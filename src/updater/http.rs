@@ -7,7 +7,7 @@ use oms_contracts::RedirectPolicy;
 use reqwest::Client;
 use url::Url;
 
-use crate::error::SessionOpsError;
+use crate::error::{SessionOpsError, redact_diagnostic_text};
 
 /// Maximum redirect hops followed when permitted by [`RedirectPolicy`].
 pub const MAX_REDIRECT_HOPS: usize = 5;
@@ -67,7 +67,9 @@ impl ReqwestReleaseTransport {
             .user_agent("oms-session-ops-updater/0.1")
             .build()
             .map_err(|err| {
-                SessionOpsError::Network(format!("failed to construct HTTPS updater client: {err}"))
+                SessionOpsError::Network(redact_diagnostic_text(&format!(
+                    "failed to construct HTTPS updater client: {err}"
+                )))
             })?;
         Ok(Self { client })
     }
@@ -85,10 +87,11 @@ impl ReleaseTransport for ReqwestReleaseTransport {
             for (name, val) in headers {
                 request = request.header(name.as_str(), val.as_str());
             }
-            let mut response = request
-                .send()
-                .await
-                .map_err(|err| SessionOpsError::Network(format!("HTTPS request failed: {err}")))?;
+            let mut response = request.send().await.map_err(|err| {
+                SessionOpsError::Network(redact_diagnostic_text(&format!(
+                    "HTTPS request failed: {err}"
+                )))
+            })?;
             let status = response.status().as_u16();
             let location = response
                 .headers()
@@ -109,7 +112,9 @@ impl ReleaseTransport for ReqwestReleaseTransport {
 
             let mut body = Vec::new();
             while let Some(chunk) = response.chunk().await.map_err(|err| {
-                SessionOpsError::Network(format!("failed reading HTTPS response stream: {err}"))
+                SessionOpsError::Network(redact_diagnostic_text(&format!(
+                    "failed reading HTTPS response stream: {err}"
+                )))
             })? {
                 let next_len = body
                     .len()
@@ -206,7 +211,8 @@ pub fn validate_redirect_hop(
 }
 
 /// Execute a bounded HTTPS `GET` enforcing `policy` on every redirect hop and stripping
-/// `Authorization` headers whenever crossing origins.
+/// sensitive authentication/session headers (`Authorization`, `Proxy-Authorization`, `Cookie`,
+/// `X-Api-Key`) whenever crossing origins.
 pub async fn fetch_with_redirect_policy(
     transport: &dyn ReleaseTransport,
     initial_url: &Url,
@@ -216,6 +222,7 @@ pub async fn fetch_with_redirect_policy(
 ) -> Result<Vec<u8>, SessionOpsError> {
     let initial_origin = canonical_https_origin(initial_url)?;
     let mut current_url = initial_url.clone();
+    let mut current_origin = initial_origin.clone();
     let mut active_headers: Vec<(String, String)> = initial_headers.to_vec();
 
     for hop in 0..=MAX_REDIRECT_HOPS {
@@ -236,11 +243,12 @@ pub async fn fetch_with_redirect_policy(
             };
             let next_url = validate_redirect_hop(&current_url, location, policy)?;
             let next_origin = canonical_https_origin(&next_url)?;
-            if next_origin != initial_origin {
-                // Never forward credentials across origins (RFC-0001 §4.3 B5).
-                active_headers.retain(|(name, _)| !name.eq_ignore_ascii_case("authorization"));
+            if next_origin != current_origin || next_origin != initial_origin {
+                // Never forward credentials or session tokens across origins (RFC-0001 §4.3 B5).
+                active_headers.retain(|(name, _)| !is_sensitive_redirect_header(name));
             }
             current_url = next_url;
+            current_origin = next_origin;
             continue;
         }
 
@@ -256,13 +264,19 @@ pub async fn fetch_with_redirect_policy(
         }
 
         return Err(SessionOpsError::Network(format!(
-            "unexpected HTTP status {} from `{}`",
-            response.status,
-            canonical_https_origin(&current_url)?
+            "unexpected HTTP status {} from `{current_origin}`",
+            response.status
         )));
     }
 
     Err(SessionOpsError::SecurityPolicy(format!(
         "redirect limit ({MAX_REDIRECT_HOPS} hops) exceeded"
     )))
+}
+
+fn is_sensitive_redirect_header(name: &str) -> bool {
+    name.eq_ignore_ascii_case("authorization")
+        || name.eq_ignore_ascii_case("proxy-authorization")
+        || name.eq_ignore_ascii_case("cookie")
+        || name.eq_ignore_ascii_case("x-api-key")
 }

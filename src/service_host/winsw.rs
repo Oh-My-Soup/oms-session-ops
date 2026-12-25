@@ -66,6 +66,7 @@ pub fn render_winsw_xml(
                 .to_owned(),
         ));
     };
+    account.validate()?;
 
     let exec_str = path_to_utf8_strict("executable", &manifest.executable)?;
     let workdir_str = path_to_utf8_strict("working_directory", &manifest.working_directory)?;
@@ -75,6 +76,9 @@ pub fn render_winsw_xml(
         ("executable", exec_str),
         ("working_directory", workdir_str),
         ("log_directory", log_dir_str),
+        ("windows_domain", account.domain()),
+        ("windows_user", account.user()),
+        ("windows_sid", account.sid()),
     ] {
         if value.contains('%') {
             return Err(SessionOpsError::SecurityPolicy(format!(
@@ -90,9 +94,9 @@ pub fn render_winsw_xml(
 
     let sddl = format!(
         "D:(A;;CCLCSWRPWPDTLOCRRC;;;SY)(A;;CCDCLCSWRPWPDTLOCRSDRCWDWO;;;BA)(A;;CCLCSWLOCRRC;;;AU)(A;;CCLCSWRPWPDTLOCRRC;;;{})",
-        account.sid
+        account.sid()
     );
-    let account_display = format!("{}\\{}", account.domain, account.user);
+    let account_display = format!("{}\\{}", account.domain(), account.user());
     let profile_label = manifest
         .profile
         .as_deref()
@@ -141,8 +145,8 @@ pub fn render_winsw_xml(
         "    <keepFiles>4</keepFiles>".to_owned(),
         "  </log>".to_owned(),
         "  <serviceaccount>".to_owned(),
-        format!("    <domain>{}</domain>", escape_xml_text(&account.domain)),
-        format!("    <user>{}</user>", escape_xml_text(&account.user)),
+        format!("    <domain>{}</domain>", escape_xml_text(account.domain())),
+        format!("    <user>{}</user>", escape_xml_text(account.user())),
         "  </serviceaccount>".to_owned(),
         format!(
             "  <securityDescriptor>{}</securityDescriptor>",

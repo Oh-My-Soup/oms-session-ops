@@ -6,7 +6,6 @@
 //! snippet highlighting and project/date/role filters (`CS-34`, `CS-37`).
 
 use std::{
-    fs::{self, File},
     io::{Read, Seek, SeekFrom},
     path::Path,
 };
@@ -18,8 +17,13 @@ use serde::{Deserialize, Serialize};
 
 use crate::{
     error::SessionOpsError,
-    importers::{ImportLimits, ImportMetadataHint, import_session_from_str},
-    types::{ForeignSource, ImportedMessageId, ImportedSession, ImportedSessionId, MessageRole},
+    importers::{
+        ImportLimits, ImportMetadataHint, import_session_from_str, open_regular_file_no_symlinks,
+    },
+    types::{
+        ForeignSource, ImportedMessage, ImportedMessageId, ImportedSession, ImportedSessionId,
+        MAX_IDENTIFIER_LEN, MessageRole,
+    },
 };
 
 /// Default search hit ceiling returned by [`TranscriptArchive::search_archive`].
@@ -262,6 +266,15 @@ impl TranscriptArchive {
         &mut self,
         session: &ImportedSession,
     ) -> Result<IndexSessionReport, SessionOpsError> {
+        self.index_session_inner(session, None, false)
+    }
+
+    fn index_session_inner(
+        &mut self,
+        session: &ImportedSession,
+        file_binding: Option<(&str, i64)>,
+        force_reindex: bool,
+    ) -> Result<IndexSessionReport, SessionOpsError> {
         let digest = compute_session_digest(session);
         let existing: Option<(i64, String, i64)> = self
             .conn
@@ -272,13 +285,15 @@ impl TranscriptArchive {
             )
             .optional()?;
 
-        if let Some((_, stored_digest, stored_count)) = &existing {
-            if stored_digest == digest.as_hex() {
-                return Ok(IndexSessionReport {
-                    session_id: session.id.clone(),
-                    messages_indexed: usize::try_from(*stored_count).unwrap_or(0),
-                    skipped_unchanged: true,
-                });
+        if !force_reindex {
+            if let Some((_, stored_digest, stored_count)) = &existing {
+                if stored_digest == digest.as_hex() {
+                    return Ok(IndexSessionReport {
+                        session_id: session.id.clone(),
+                        messages_indexed: usize::try_from(*stored_count).unwrap_or(0),
+                        skipped_unchanged: true,
+                    });
+                }
             }
         }
 
@@ -290,38 +305,75 @@ impl TranscriptArchive {
             .unwrap_or(session.id.as_str());
 
         let tx = self.conn.transaction()?;
+        if let Some((path_key, _)) = file_binding {
+            // Remove any prior session row bound to `file_path` under a different `session_id`
+            // so rewriting a file with a new session ID never hits a UNIQUE constraint or leaves
+            // orphaned messages behind.
+            tx.execute(
+                "DELETE FROM sessions WHERE file_path = ?1 AND session_id != ?2",
+                params![path_key, session.id.as_str()],
+            )?;
+        }
+
         let session_row_id: i64 = if let Some((row_id, _, _)) = existing {
             tx.execute(
                 "DELETE FROM messages WHERE session_row_id = ?1",
                 params![row_id],
             )?;
-            tx.execute(
-                "UPDATE sessions
-                 SET source = ?2, project_cwd = ?3, title = ?4, created_at_ms = ?5,
-                     modified_at_ms = ?6, content_digest = ?7
-                 WHERE id = ?1",
-                params![
-                    row_id,
-                    session.source.slug(),
-                    project_cwd,
-                    title,
-                    session.created_at_ms,
-                    session.modified_at_ms,
-                    digest.as_hex()
-                ],
-            )?;
+            if let Some((path_key, db_offset)) = file_binding {
+                tx.execute(
+                    "UPDATE sessions
+                     SET source = ?2, project_cwd = ?3, title = ?4, created_at_ms = ?5,
+                         modified_at_ms = ?6, content_digest = ?7, file_path = ?8,
+                         indexed_offset = ?9
+                     WHERE id = ?1",
+                    params![
+                        row_id,
+                        session.source.slug(),
+                        project_cwd,
+                        title,
+                        session.created_at_ms,
+                        session.modified_at_ms,
+                        digest.as_hex(),
+                        path_key,
+                        db_offset
+                    ],
+                )?;
+            } else {
+                tx.execute(
+                    "UPDATE sessions
+                     SET source = ?2, project_cwd = ?3, title = ?4, created_at_ms = ?5,
+                         modified_at_ms = ?6, content_digest = ?7
+                     WHERE id = ?1",
+                    params![
+                        row_id,
+                        session.source.slug(),
+                        project_cwd,
+                        title,
+                        session.created_at_ms,
+                        session.modified_at_ms,
+                        digest.as_hex()
+                    ],
+                )?;
+            }
             row_id
         } else {
+            let (bound_path, bound_offset) = match file_binding {
+                Some((path_key, db_offset)) => (Some(path_key), db_offset),
+                None => (None, 0),
+            };
             tx.execute(
                 "INSERT INTO sessions (
-                     session_id, source, project_cwd, title, created_at_ms, modified_at_ms,
-                     message_count, content_digest
-                 ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, 0, ?7)",
+                     session_id, source, project_cwd, title, file_path, indexed_offset,
+                     created_at_ms, modified_at_ms, message_count, content_digest
+                 ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, 0, ?9)",
                 params![
                     session.id.as_str(),
                     session.source.slug(),
                     project_cwd,
                     title,
+                    bound_path,
+                    bound_offset,
                     session.created_at_ms,
                     session.modified_at_ms,
                     digest.as_hex()
@@ -378,25 +430,15 @@ impl TranscriptArchive {
     /// - Skips completely when the file size matches the recorded `indexed_offset`.
     /// - Appends only newly written complete newline-terminated lines when the file grew.
     /// - Re-indexes from offset `0` cleanly when the file shrank or was rewritten.
-    /// - Refuses symlinks (`CS-34`) and enforces [`ImportLimits`] (`CS-37`).
+    /// - Opens the target without following symlinks at the file or its parent directories
+    ///   (`CS-34`) and enforces [`ImportLimits`] (`CS-37`).
     pub fn index_jsonl_file(
         &mut self,
         source: ForeignSource,
         file_path: &Path,
         limits: &ImportLimits,
     ) -> Result<IndexFileReport, SessionOpsError> {
-        let meta = fs::symlink_metadata(file_path)?;
-        if meta.file_type().is_symlink() {
-            return Err(SessionOpsError::SecurityPolicy(
-                "refusing to index transcript file through a symbolic link".to_owned(),
-            ));
-        }
-        if !meta.file_type().is_file() {
-            return Err(SessionOpsError::InvalidInput(
-                "transcript path must be a regular file".to_owned(),
-            ));
-        }
-        let file_size = meta.len();
+        let (mut file, file_size) = open_regular_file_no_symlinks(file_path)?;
         let max_u64 = u64::try_from(limits.max_input_bytes).unwrap_or(u64::MAX);
         if file_size > max_u64 {
             return Err(SessionOpsError::LimitExceeded {
@@ -407,16 +449,17 @@ impl TranscriptArchive {
         }
 
         let path_key = file_path.to_string_lossy().into_owned();
-        let existing: Option<(i64, String, i64)> = self
+        let existing: Option<(i64, String, i64, String)> = self
             .conn
             .query_row(
-                "SELECT id, session_id, indexed_offset FROM sessions WHERE file_path = ?1",
+                "SELECT id, session_id, indexed_offset, content_digest
+                 FROM sessions WHERE file_path = ?1",
                 params![&path_key],
-                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
             )
             .optional()?;
 
-        if let Some((row_id, stored_session_id, stored_offset)) = existing {
+        if let Some((row_id, stored_session_id, stored_offset, stored_digest)) = existing {
             let stored_u64 = u64::try_from(stored_offset).unwrap_or(0);
             if file_size == stored_u64 {
                 return Ok(IndexFileReport {
@@ -429,7 +472,6 @@ impl TranscriptArchive {
             }
             if file_size > stored_u64 {
                 let delta_bytes = file_size.saturating_sub(stored_u64);
-                let mut file = File::open(file_path)?;
                 file.seek(SeekFrom::Start(stored_u64))?;
                 let mut chunk = Vec::new();
                 file.by_ref().take(delta_bytes).read_to_end(&mut chunk)?;
@@ -448,11 +490,6 @@ impl TranscriptArchive {
                 let delta_text = std::str::from_utf8(complete_slice).map_err(|err| {
                     SessionOpsError::Parse(format!("appended transcript chunk is not UTF-8: {err}"))
                 })?;
-                let hint = ImportMetadataHint {
-                    fallback_session_id: Some(stored_session_id.clone()),
-                    ..ImportMetadataHint::default()
-                };
-                let parsed = import_session_from_str(source, delta_text, limits, &hint)?;
                 let next_offset = stored_u64
                     .checked_add(u64::try_from(complete_len).unwrap_or(0))
                     .ok_or(SessionOpsError::ArithmeticOverflow(
@@ -461,6 +498,28 @@ impl TranscriptArchive {
                 let next_offset_i64 = i64::try_from(next_offset)
                     .map_err(|_| SessionOpsError::ArithmeticOverflow("archive_indexed_offset"))?;
 
+                if delta_text.trim().is_empty() {
+                    self.conn.execute(
+                        "UPDATE sessions SET indexed_offset = ?2 WHERE id = ?1",
+                        params![row_id, next_offset_i64],
+                    )?;
+                    return Ok(IndexFileReport {
+                        session_id: ImportedSessionId::new(stored_session_id)?,
+                        indexed_offset: next_offset,
+                        messages_added: 0,
+                        full_reindex: false,
+                        skipped_unchanged: false,
+                    });
+                }
+
+                let hint = ImportMetadataHint {
+                    fallback_session_id: Some(stored_session_id.clone()),
+                    ..ImportMetadataHint::default()
+                };
+                let parsed = import_session_from_str(source, delta_text, limits, &hint)?;
+                let updated_digest =
+                    compute_incremental_digest(&stored_digest, next_offset, &parsed.messages);
+
                 let tx = self.conn.transaction()?;
                 let mut added: usize = 0;
                 {
@@ -468,7 +527,7 @@ impl TranscriptArchive {
                         "INSERT INTO messages (session_row_id, message_id, role, timestamp_ms, text)
                          VALUES (?1, ?2, ?3, ?4, ?5)",
                     )?;
-                    for message in &parsed.messages {
+                    for (ordinal, message) in parsed.messages.iter().enumerate() {
                         if message.is_meta {
                             continue;
                         }
@@ -477,10 +536,11 @@ impl TranscriptArchive {
                         if trimmed.is_empty() {
                             continue;
                         }
-                        let unique_id = format!("off-{next_offset}-{}", message.id.as_str());
+                        let unique_id =
+                            build_bounded_offset_message_id(next_offset, ordinal, &message.id)?;
                         insert_msg.execute(params![
                             row_id,
-                            unique_id,
+                            unique_id.as_str(),
                             message.role.as_str(),
                             message.timestamp_ms,
                             trimmed
@@ -498,9 +558,16 @@ impl TranscriptArchive {
                     "UPDATE sessions
                      SET indexed_offset = ?2,
                          message_count = message_count + ?3,
-                         modified_at_ms = MAX(modified_at_ms, ?4)
+                         modified_at_ms = MAX(modified_at_ms, ?4),
+                         content_digest = ?5
                      WHERE id = ?1",
-                    params![row_id, next_offset_i64, added_i64, parsed.modified_at_ms],
+                    params![
+                        row_id,
+                        next_offset_i64,
+                        added_i64,
+                        parsed.modified_at_ms,
+                        updated_digest.as_hex()
+                    ],
                 )?;
                 tx.commit()?;
 
@@ -514,8 +581,9 @@ impl TranscriptArchive {
             }
         }
 
-        // Initial indexing or truncated/rewritten file: read up to last complete newline.
-        let mut file = File::open(file_path)?;
+        // Initial indexing or truncated/rewritten file: read from already-open handle up to last
+        // complete newline.
+        file.seek(SeekFrom::Start(0))?;
         let mut raw = Vec::new();
         file.by_ref()
             .take(max_u64.saturating_add(1))
@@ -545,15 +613,11 @@ impl TranscriptArchive {
             ..ImportMetadataHint::default()
         };
         let session = import_session_from_str(source, text, limits, &hint)?;
-        let report = self.index_session(&session)?;
 
         let indexed_offset = u64::try_from(effective_len).unwrap_or(0);
         let db_offset = i64::try_from(indexed_offset)
             .map_err(|_| SessionOpsError::ArithmeticOverflow("archive_indexed_offset"))?;
-        self.conn.execute(
-            "UPDATE sessions SET file_path = ?2, indexed_offset = ?3 WHERE session_id = ?1",
-            params![session.id.as_str(), &path_key, db_offset],
-        )?;
+        let report = self.index_session_inner(&session, Some((&path_key, db_offset)), true)?;
 
         Ok(IndexFileReport {
             session_id: report.session_id,
@@ -829,4 +893,65 @@ fn compute_session_digest(session: &ImportedSession) -> ContentDigest {
         buf.push(0);
     }
     ContentDigest::sha256_of(&buf)
+}
+
+fn compute_incremental_digest(
+    previous_digest: &str,
+    next_offset: u64,
+    appended_messages: &[ImportedMessage],
+) -> ContentDigest {
+    let mut buf = Vec::new();
+    buf.extend_from_slice(b"incremental\0");
+    buf.extend_from_slice(previous_digest.as_bytes());
+    buf.push(0);
+    buf.extend_from_slice(&next_offset.to_le_bytes());
+    for message in appended_messages {
+        if message.is_meta {
+            continue;
+        }
+        let text = message.plain_text();
+        let trimmed = text.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        buf.extend_from_slice(message.id.as_str().as_bytes());
+        buf.push(0);
+        buf.extend_from_slice(message.role.as_str().as_bytes());
+        buf.push(0);
+        buf.extend_from_slice(&message.timestamp_ms.to_le_bytes());
+        buf.extend_from_slice(trimmed.as_bytes());
+        buf.push(0);
+    }
+    ContentDigest::sha256_of(&buf)
+}
+
+fn build_bounded_offset_message_id(
+    offset: u64,
+    ordinal: usize,
+    base_id: &ImportedMessageId,
+) -> Result<ImportedMessageId, SessionOpsError> {
+    let prefix = format!("off-{offset}-");
+    let raw = base_id.as_str();
+    if prefix.len().saturating_add(raw.len()) <= MAX_IDENTIFIER_LEN {
+        return ImportedMessageId::new(format!("{prefix}{raw}"));
+    }
+    let digest = ContentDigest::sha256_of(raw.as_bytes());
+    let short_hash = digest.as_hex().get(0..16).unwrap_or("0");
+    let suffix = format!("-{ordinal}-{short_hash}");
+    let budget = MAX_IDENTIFIER_LEN
+        .saturating_sub(prefix.len())
+        .saturating_sub(suffix.len());
+    let mut truncated = String::new();
+    for ch in raw.chars() {
+        if truncated.len().saturating_add(ch.len_utf8()) > budget {
+            break;
+        }
+        truncated.push(ch);
+    }
+    let clean_head = truncated.trim_end();
+    if clean_head.is_empty() {
+        ImportedMessageId::new(format!("{prefix}{ordinal}-{short_hash}"))
+    } else {
+        ImportedMessageId::new(format!("{prefix}{clean_head}{suffix}"))
+    }
 }

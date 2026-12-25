@@ -4,14 +4,22 @@
 //! salted pseudonyms (`user_1`, `repo_1`, `host_1`, `email_1@example.invalid`, `ip_1`, `url_1`,
 //! `secret_1`), and fails closed on unknown JSON record fields (`CS-34`, `CS-54`).
 
+mod patterns;
 mod scrub;
 
 use serde_json::{Map, Value};
 
 pub use crate::anonymizer::scrub::{AnonymizeStats, PseudonymCategory, PseudonymStyle};
 use crate::{
-    anonymizer::scrub::{PseudonymTable, looks_like_filesystem_path},
+    anonymizer::{
+        patterns::{
+            is_secret_token, looks_like_domain_or_host, looks_like_email,
+            looks_like_filesystem_path, looks_like_url, split_ip_token, split_user_at_host,
+        },
+        scrub::PseudonymTable,
+    },
     error::SessionOpsError,
+    importers::parse_iso8601_utc_ms,
     types::{ImportedMessage, ImportedSession, MessageContentBlock, SecretSalt, SubagentTrace},
 };
 
@@ -397,7 +405,20 @@ impl SessionAnonymizer {
                                 self.anonymize_tool_arguments(val)
                             }
                         }
-                        "limit" | "offset" | "timeout" | "start_line" | "end_line" => val.clone(),
+                        "url" | "uri" | "href" => {
+                            if let Some(raw_url) = val.as_str() {
+                                Value::String(self.table.scrub_url(raw_url))
+                            } else {
+                                self.anonymize_tool_arguments(val)
+                            }
+                        }
+                        "limit" | "offset" | "timeout" | "start_line" | "end_line" => {
+                            if val.is_number() || val.is_null() {
+                                val.clone()
+                            } else {
+                                self.anonymize_tool_arguments(val)
+                            }
+                        }
                         _ => self.anonymize_tool_arguments(val),
                     };
                     out.insert(key.clone(), scrubbed_val);
@@ -426,7 +447,8 @@ impl SessionAnonymizer {
         for (key, val) in map {
             match classify_field_rule(key) {
                 FieldRule::KeepMetadata => {
-                    out.insert(key.clone(), keep_safe_metadata(val, &mut self.table));
+                    let safe_val = self.keep_safe_metadata(key, val);
+                    out.insert(key.clone(), safe_val);
                 }
                 FieldRule::Path => {
                     let mapped = match val {
@@ -436,6 +458,22 @@ impl SessionAnonymizer {
                                 .iter()
                                 .map(|item| match item.as_str() {
                                     Some(path_str) => Value::String(self.anonymize_path(path_str)),
+                                    None => Value::String(self.anonymize_opaque(item)),
+                                })
+                                .collect(),
+                        ),
+                        other => Value::String(self.anonymize_opaque(other)),
+                    };
+                    out.insert(key.clone(), mapped);
+                }
+                FieldRule::Url => {
+                    let mapped = match val {
+                        Value::String(url_str) => Value::String(self.table.scrub_url(url_str)),
+                        Value::Array(items) => Value::Array(
+                            items
+                                .iter()
+                                .map(|item| match item.as_str() {
+                                    Some(url_str) => Value::String(self.table.scrub_url(url_str)),
                                     None => Value::String(self.anonymize_opaque(item)),
                                 })
                                 .collect(),
@@ -500,12 +538,55 @@ impl SessionAnonymizer {
             .pseudonym(PseudonymCategory::Placeholder, &serialized);
         format!("[opaque {token}: {} bytes]", serialized.len())
     }
+
+    fn keep_safe_metadata(&mut self, key: &str, val: &Value) -> Value {
+        match val {
+            Value::Null | Value::Bool(_) | Value::Number(_) => val.clone(),
+            Value::String(text) => {
+                if is_safe_metadata_string(key, text, &self.config) {
+                    Value::String(text.clone())
+                } else {
+                    Value::String(self.scrub_unsafe_metadata_string(text))
+                }
+            }
+            other => Value::String(self.table.redact_envelope(&other.to_string())),
+        }
+    }
+
+    fn scrub_unsafe_metadata_string(&mut self, text: &str) -> String {
+        if looks_like_url(text) {
+            return self.table.scrub_url(text);
+        }
+        if is_secret_token(text) {
+            self.table.stats.credentials_scrubbed =
+                self.table.stats.credentials_scrubbed.saturating_add(1);
+            return self.table.pseudonym(PseudonymCategory::Secret, text);
+        }
+        if looks_like_email(text) {
+            self.table.stats.emails_scrubbed = self.table.stats.emails_scrubbed.saturating_add(1);
+            return self.table.pseudonym(PseudonymCategory::Email, text);
+        }
+        if split_ip_token(text).is_some() {
+            self.table.stats.ips_scrubbed = self.table.stats.ips_scrubbed.saturating_add(1);
+            return self.table.pseudonym(PseudonymCategory::Ip, text);
+        }
+        if looks_like_filesystem_path(text) {
+            return self.table.scrub_path(text);
+        }
+        if looks_like_domain_or_host(text) {
+            self.table.stats.hostnames_scrubbed =
+                self.table.stats.hostnames_scrubbed.saturating_add(1);
+            return self.table.pseudonym(PseudonymCategory::Host, text);
+        }
+        self.table.pseudonym(PseudonymCategory::Placeholder, text)
+    }
 }
 
 #[derive(Debug, Clone, Copy)]
 enum FieldRule {
     KeepMetadata,
     Path,
+    Url,
     Command,
     Text,
     ToolName,
@@ -552,9 +633,8 @@ fn classify_field_rule(key: &str) -> FieldRule {
         | "total_tokens"
         | "duration_ms"
         | "step_index" => FieldRule::KeepMetadata,
-        "cwd" | "path" | "paths" | "file" | "files" | "file_path" | "workspace" | "url" => {
-            FieldRule::Path
-        }
+        "cwd" | "path" | "paths" | "file" | "files" | "file_path" | "workspace" => FieldRule::Path,
+        "url" => FieldRule::Url,
         "command" | "cmd" => FieldRule::Command,
         "text" | "content" | "thinking" | "output" | "summary" | "title" | "customTitle"
         | "aiTitle" | "error" | "errorMessage" | "display" | "prompt" => FieldRule::Text,
@@ -565,24 +645,105 @@ fn classify_field_rule(key: &str) -> FieldRule {
     }
 }
 
-fn keep_safe_metadata(val: &Value, table: &mut PseudonymTable) -> Value {
-    match val {
-        Value::Null | Value::Bool(_) | Value::Number(_) => val.clone(),
-        Value::String(text) => {
-            let safe_identifier = text.len() <= 128
-                && text.bytes().all(|byte| {
-                    byte.is_ascii_alphanumeric()
-                        || matches!(byte, b'-' | b'_' | b'.' | b':' | b'/' | b'+' | b'@')
-                })
-                && !looks_like_filesystem_path(text);
-            if safe_identifier {
-                Value::String(text.clone())
-            } else {
-                Value::String(table.pseudonym(PseudonymCategory::Placeholder, text))
-            }
-        }
-        other => Value::String(table.redact_envelope(&other.to_string())),
+fn is_safe_metadata_string(key: &str, text: &str, config: &AnonymizerConfig) -> bool {
+    if text.is_empty() || text.len() > 128 {
+        return false;
     }
+    // Numeric and boolean metadata keys must never pass arbitrary strings through verbatim.
+    if matches!(
+        key,
+        "timestamp_ms"
+            | "isError"
+            | "is_error"
+            | "isMeta"
+            | "isSidechain"
+            | "exitCode"
+            | "exit_code"
+            | "input_tokens"
+            | "output_tokens"
+            | "cache_read_input_tokens"
+            | "cache_creation_input_tokens"
+            | "total_tokens"
+            | "duration_ms"
+            | "step_index"
+    ) {
+        return false;
+    }
+    if matches!(key, "timestamp" | "created_at" | "updated_at") {
+        let is_numeric_ts = text.len() <= 20 && text.bytes().all(|byte| byte.is_ascii_digit());
+        return is_numeric_ts || parse_iso8601_utc_ms(text).is_some();
+    }
+
+    // Refuse all PII, credentials, URLs, emails, IPs, hostnames, paths, and configured literals.
+    if text.contains('@')
+        || text.contains("://")
+        || text.contains("..")
+        || looks_like_url(text)
+        || looks_like_filesystem_path(text)
+        || looks_like_email(text)
+        || split_user_at_host(text).is_some()
+        || split_ip_token(text).is_some()
+        || is_secret_token(text)
+        || looks_like_domain_or_host(text)
+        || matches_configured_pii(text, config)
+    {
+        return false;
+    }
+
+    if key == "model" {
+        return is_safe_model_identifier(text);
+    }
+
+    // Strict identifier alphabet for all other string metadata keys (no `/`, `:`, or `@`).
+    text.bytes()
+        .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_' | b'.' | b'+'))
+}
+
+fn is_safe_model_identifier(text: &str) -> bool {
+    if text.starts_with('/')
+        || text.ends_with('/')
+        || text.starts_with(':')
+        || text.ends_with(':')
+        || text.matches('/').count() > 1
+        || text.matches(':').count() > 1
+    {
+        return false;
+    }
+    if !text.bytes().all(|byte| {
+        byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_' | b'.' | b'+' | b'/' | b':')
+    }) {
+        return false;
+    }
+    if let Some((left, right)) = text.split_once(':') {
+        // Refuse `host:port` patterns where right side is pure digits and left side has a dot.
+        if left.contains('.') && right.bytes().all(|byte| byte.is_ascii_digit()) {
+            return false;
+        }
+        if is_secret_token(left) || is_secret_token(right) || looks_like_domain_or_host(left) {
+            return false;
+        }
+    }
+    if let Some((provider, model)) = text.split_once('/') {
+        if provider.is_empty()
+            || model.is_empty()
+            || is_secret_token(provider)
+            || is_secret_token(model)
+            || looks_like_domain_or_host(provider)
+            || looks_like_domain_or_host(model)
+        {
+            return false;
+        }
+    }
+    true
+}
+
+fn matches_configured_pii(text: &str, config: &AnonymizerConfig) -> bool {
+    config
+        .known_usernames
+        .iter()
+        .chain(config.known_hostnames.iter())
+        .chain(config.known_repos.iter())
+        .any(|item| !item.is_empty() && text.eq_ignore_ascii_case(item))
 }
 
 const BUILTIN_TOOL_NAMES: &[&str] = &[

@@ -6,6 +6,7 @@
 //! integrity verification (`CS-27`, `CS-34`, `CS-37`).
 
 mod frontmatter;
+mod scripts;
 
 use std::{
     collections::BTreeMap,
@@ -16,7 +17,8 @@ use std::{
 
 use oms_contracts::ContentDigest;
 use oms_platform_fs_safe::{
-    ConfinedRoot, EntryKind, WalkConfig, WorkspaceBoundary, validate_relative_path, walk_confined,
+    ConfinedRoot, EntryKind, WalkConfig, WalkLimitReason, WorkspaceBoundary,
+    validate_relative_path, walk_confined,
 };
 use oms_platform_user::private;
 use semver::Version;
@@ -28,6 +30,7 @@ pub use crate::skills::frontmatter::{
 };
 use crate::{
     error::SessionOpsError,
+    skills::scripts::is_script_or_executable_file,
     types::{SkillName, is_windows_reserved_stem},
 };
 
@@ -37,12 +40,19 @@ pub const SKILL_ENTRYPOINT_FILENAME: &str = "SKILL.md";
 pub const SKILL_REGISTRY_FILENAME: &str = "registry.json";
 /// Maximum number of files permitted inside a single skill bundle (`CS-37`).
 pub const MAX_SKILL_BUNDLE_FILES: usize = 128;
+/// Maximum directory/file path component depth permitted inside a skill bundle (`CS-37`).
+pub const MAX_SKILL_BUNDLE_DEPTH: usize = 8;
 /// Maximum byte size permitted for any single file inside a skill bundle (1 MiB, `CS-37`).
 pub const MAX_SKILL_FILE_BYTES: usize = 1_024 * 1024;
 /// Maximum total unpacked bytes across all files in a single skill bundle (8 MiB, `CS-37`).
 pub const MAX_SKILL_BUNDLE_TOTAL_BYTES: usize = 8 * 1024 * 1024;
 /// Maximum number of installed skills allowed in a single registry (`CS-37`).
 pub const MAX_INSTALLED_SKILLS: usize = 512;
+
+/// Maximum filesystem entries (files plus intermediate directories) walked during install or
+/// integrity verification for a bundle bounded by [`MAX_SKILL_BUNDLE_FILES`] and
+/// [`MAX_SKILL_BUNDLE_DEPTH`].
+const MAX_SKILL_BUNDLE_WALK_ENTRIES: usize = MAX_SKILL_BUNDLE_FILES * MAX_SKILL_BUNDLE_DEPTH;
 
 const REGISTRY_SCHEMA_VERSION: u32 = 1;
 
@@ -359,7 +369,10 @@ impl SkillRegistryManager {
         })?;
         let parsed = parse_skill_markdown(skill_md_text)?;
 
-        let has_scripts = bundle.files.keys().any(|rel| is_script_relative_path(rel));
+        let has_scripts = bundle
+            .files
+            .iter()
+            .any(|(rel, bytes)| is_script_or_executable_file(rel, bytes));
         if has_scripts && !options.allow_scripts {
             return Err(SessionOpsError::SecurityPolicy(format!(
                 "skill `{}` ships scripts; pass `allow_scripts: true` to install it",
@@ -442,15 +455,23 @@ impl SkillRegistryManager {
     ) -> Result<InstalledSkillRecord, SessionOpsError> {
         let confined = ConfinedRoot::open(source_dir)?;
         let walk_config = WalkConfig {
-            max_depth: 8,
-            max_entries: MAX_SKILL_BUNDLE_FILES.saturating_add(64),
+            max_depth: MAX_SKILL_BUNDLE_DEPTH,
+            max_entries: MAX_SKILL_BUNDLE_WALK_ENTRIES,
             follow_symlinks: false,
             include_hidden: true,
             exclude_patterns: vec![".git".to_owned(), ".git/**".to_owned()],
             respect_gitignore_names: false,
         };
         let report = walk_confined(&confined, &walk_config)?;
-        if report.limit_reason.is_some() {
+        if report.truncated || report.limit_reason.is_some() {
+            if report.limit_reason == Some(WalkLimitReason::MaxDepth) {
+                return Err(SessionOpsError::LimitExceeded {
+                    resource: "skill_bundle_depth",
+                    observed: u64::try_from(MAX_SKILL_BUNDLE_DEPTH.saturating_add(1))
+                        .unwrap_or(u64::MAX),
+                    max: u64::try_from(MAX_SKILL_BUNDLE_DEPTH).unwrap_or(u64::MAX),
+                });
+            }
             return Err(SessionOpsError::LimitExceeded {
                 resource: "skill_bundle_files",
                 observed: u64::try_from(report.entries.len()).unwrap_or(u64::MAX),
@@ -464,6 +485,12 @@ impl SkillRegistryManager {
             if entry.file_type == EntryKind::Symlink {
                 return Err(SessionOpsError::SecurityPolicy(format!(
                     "skill source directory contains forbidden symlink `{}`",
+                    entry.rel_path
+                )));
+            }
+            if entry.file_type == EntryKind::Other {
+                return Err(SessionOpsError::SecurityPolicy(format!(
+                    "skill source directory contains unsupported special file `{}`",
                     entry.rel_path
                 )));
             }
@@ -627,19 +654,32 @@ impl SkillRegistryManager {
             return Ok(SkillIntegrityStatus::MissingFiles);
         };
         let walk_config = WalkConfig {
-            max_depth: 8,
-            max_entries: MAX_SKILL_BUNDLE_FILES.saturating_add(64),
+            max_depth: MAX_SKILL_BUNDLE_DEPTH,
+            max_entries: MAX_SKILL_BUNDLE_WALK_ENTRIES,
             follow_symlinks: false,
             include_hidden: true,
             exclude_patterns: Vec::new(),
             respect_gitignore_names: false,
         };
         let report = walk_confined(&confined, &walk_config)?;
+        if report.truncated || report.limit_reason.is_some() {
+            return Err(SessionOpsError::SecurityPolicy(format!(
+                "installed skill `{}` exceeded integrity walk bounds ({:?}); refusing to mark verified",
+                record.name, report.limit_reason
+            )));
+        }
         let mut live_files = BTreeMap::new();
+        let mut total_bytes: usize = 0;
         for entry in report.entries {
             if entry.file_type == EntryKind::Symlink {
                 return Err(SessionOpsError::SecurityPolicy(format!(
                     "unexpected symlink `{}` inside installed skill `{}`",
+                    entry.rel_path, record.name
+                )));
+            }
+            if entry.file_type == EntryKind::Other {
+                return Err(SessionOpsError::SecurityPolicy(format!(
+                    "unexpected special file `{}` inside installed skill `{}`",
                     entry.rel_path, record.name
                 )));
             }
@@ -656,7 +696,23 @@ impl SkillRegistryManager {
                     max: u64::try_from(MAX_SKILL_FILE_BYTES).unwrap_or(u64::MAX),
                 });
             }
+            total_bytes = total_bytes.checked_add(read.bytes.len()).ok_or(
+                SessionOpsError::ArithmeticOverflow("skill_bundle_total_bytes"),
+            )?;
+            if total_bytes > MAX_SKILL_BUNDLE_TOTAL_BYTES {
+                return Err(SessionOpsError::LimitExceeded {
+                    resource: "skill_bundle_total_bytes",
+                    observed: u64::try_from(total_bytes).unwrap_or(u64::MAX),
+                    max: u64::try_from(MAX_SKILL_BUNDLE_TOTAL_BYTES).unwrap_or(u64::MAX),
+                });
+            }
             live_files.insert(entry.rel_path, read.bytes);
+            if live_files.len() > MAX_SKILL_BUNDLE_FILES {
+                return Err(SessionOpsError::SecurityPolicy(format!(
+                    "installed skill `{}` contains more than {MAX_SKILL_BUNDLE_FILES} files",
+                    record.name
+                )));
+            }
         }
         if !live_files.contains_key(SKILL_ENTRYPOINT_FILENAME) {
             return Ok(SkillIntegrityStatus::MissingFiles);
@@ -732,6 +788,13 @@ fn validate_bundle_bounds_and_paths(
             return Err(SessionOpsError::InvalidInput(
                 "skill bundle contains empty relative path".to_owned(),
             ));
+        }
+        if components.len() > MAX_SKILL_BUNDLE_DEPTH {
+            return Err(SessionOpsError::LimitExceeded {
+                resource: "skill_bundle_depth",
+                observed: u64::try_from(components.len()).unwrap_or(u64::MAX),
+                max: u64::try_from(MAX_SKILL_BUNDLE_DEPTH).unwrap_or(u64::MAX),
+            });
         }
         for comp in &components {
             if is_windows_reserved_stem(comp) || comp == SKILL_REGISTRY_FILENAME {
@@ -811,22 +874,6 @@ fn remove_confined_tree(
         fs::remove_file(&contained.absolute)?;
     }
     Ok(())
-}
-
-fn is_script_relative_path(rel_path: &str) -> bool {
-    if rel_path.starts_with("scripts/") {
-        return true;
-    }
-    Path::new(rel_path)
-        .extension()
-        .and_then(|ext| ext.to_str())
-        .is_some_and(|ext| {
-            let lower = ext.to_ascii_lowercase();
-            matches!(
-                lower.as_str(),
-                "sh" | "bash" | "zsh" | "ps1" | "bat" | "cmd" | "py" | "js" | "ts" | "rb"
-            )
-        })
 }
 
 fn current_epoch_ms() -> i64 {

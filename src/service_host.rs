@@ -16,10 +16,10 @@ use std::{
 };
 
 use oms_contracts::ContentDigest;
-use serde::{Deserialize, Serialize};
+use serde::{Deserialize, Deserializer, Serialize};
 
 pub use crate::service_host::{
-    launchd::render_launchd_plist,
+    launchd::{launchd_lifecycle_commands, render_launchd_plist},
     systemd::{parse_systemd_exec_start, quote_systemd_word, render_systemd_unit},
     winsw::{
         WINSW_PINNED_SHA256, WINSW_PINNED_VERSION, quote_windows_command_arg, render_winsw_xml,
@@ -205,14 +205,34 @@ fn validate_profile_name(name: &str) -> Result<(), SessionOpsError> {
 }
 
 /// Validated non-built-in Windows user account metadata for `WinSW` service registration.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+///
+/// Fields are encapsulated so neither mutation nor deserialization can bypass SID and
+/// `%`-expansion validation (`CS-26`, `CS-27`, `CS-34`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct WindowsServiceAccount {
     /// Windows domain or local computer name (e.g. `WORKSTATION`).
-    pub domain: String,
+    domain: String,
     /// Windows username (e.g. `alice`).
-    pub user: String,
+    user: String,
     /// Windows Security Identifier (`S-1-5-21-...`), refusing `LocalSystem` and built-in SIDs.
-    pub sid: String,
+    sid: String,
+}
+
+#[derive(Deserialize)]
+struct RawWindowsServiceAccount {
+    domain: String,
+    user: String,
+    sid: String,
+}
+
+impl<'de> Deserialize<'de> for WindowsServiceAccount {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: Deserializer<'de>,
+    {
+        let raw = RawWindowsServiceAccount::deserialize(deserializer)?;
+        Self::new(raw.domain, raw.user, raw.sid).map_err(serde::de::Error::custom)
+    }
 }
 
 impl WindowsServiceAccount {
@@ -222,23 +242,63 @@ impl WindowsServiceAccount {
         user: impl Into<String>,
         sid: impl Into<String>,
     ) -> Result<Self, SessionOpsError> {
-        let domain = domain.into();
-        let user = user.into();
-        let sid = sid.into();
-        validate_no_control_chars("windows_domain", &domain)?;
-        validate_no_control_chars("windows_user", &user)?;
-        if domain.is_empty() || user.is_empty() {
+        let account = Self {
+            domain: domain.into(),
+            user: user.into(),
+            sid: sid.into(),
+        };
+        account.validate()?;
+        Ok(account)
+    }
+
+    /// Borrow the validated Windows domain or local computer name.
+    pub fn domain(&self) -> &str {
+        &self.domain
+    }
+
+    /// Borrow the validated Windows account username.
+    pub fn user(&self) -> &str {
+        &self.user
+    }
+
+    /// Borrow the validated non-built-in Windows user SID (`S-1-5-21-...`).
+    pub fn sid(&self) -> &str {
+        &self.sid
+    }
+
+    /// Re-validate all account fields against control bytes, `%` expansion, and SID policy.
+    pub fn validate(&self) -> Result<(), SessionOpsError> {
+        validate_no_control_chars("windows_domain", &self.domain)?;
+        validate_no_control_chars("windows_user", &self.user)?;
+        validate_no_control_chars("windows_sid", &self.sid)?;
+        if self.domain.trim().is_empty() || self.user.trim().is_empty() {
             return Err(SessionOpsError::InvalidInput(
                 "Windows service domain and username must not be empty".to_owned(),
             ));
         }
-        if !is_valid_windows_user_sid(&sid) {
+        if self.domain.len() > 256 || self.user.len() > 256 {
+            return Err(SessionOpsError::InvalidInput(
+                "Windows service domain and username must be at most 256 bytes".to_owned(),
+            ));
+        }
+        if self.domain.contains('%') || self.user.contains('%') {
+            return Err(SessionOpsError::SecurityPolicy(
+                "WinSW refuses Windows service domain or username containing `%` due to unescaped environment expansion"
+                    .to_owned(),
+            ));
+        }
+        if self.domain.contains('\\') || self.user.contains('\\') {
+            return Err(SessionOpsError::SecurityPolicy(
+                "Windows service domain and username must not contain `\\`".to_owned(),
+            ));
+        }
+        if !is_valid_windows_user_sid(&self.sid) {
             return Err(SessionOpsError::SecurityPolicy(
                 "refusing non-user Windows SID (only real user SIDs matching S-1-5-21-a-b-c-rid are permitted; LocalSystem is forbidden)"
                     .to_owned(),
             ));
         }
-        Ok(Self { domain, user, sid })
+        Ok(())
     }
 }
 
@@ -354,6 +414,9 @@ impl ServiceManifest {
             return Err(SessionOpsError::InvalidInput(
                 "restart_delay_seconds must be in 1..=3600".to_owned(),
             ));
+        }
+        if let Some(ref account) = self.windows_account {
+            account.validate()?;
         }
         Ok(())
     }
@@ -504,9 +567,11 @@ fn is_valid_windows_user_sid(sid: &str) -> bool {
     };
     let parts: Vec<&str> = rest.split('-').collect();
     parts.len() == 4
-        && parts
-            .iter()
-            .all(|part| !part.is_empty() && part.bytes().all(|byte| byte.is_ascii_digit()))
+        && parts.iter().all(|part| {
+            !part.is_empty()
+                && part.bytes().all(|byte| byte.is_ascii_digit())
+                && part.parse::<u32>().is_ok()
+        })
 }
 
 fn is_sensitive_env_key(key: &str) -> bool {

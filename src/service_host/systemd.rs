@@ -10,12 +10,34 @@ use crate::{
     },
 };
 
-/// Quote one `systemd` unit-file word (`ExecStart=` argument or `Environment=KEY=VALUE` pair).
+/// Quote one `systemd` `ExecStart=` word with strict specifier and variable escaping.
 ///
-/// Rejects NUL, CR, and LF bytes (`CS-34`); escapes `\` as `\\`, `"` as `\"`, and `%` as `%%` so
-/// systemd specifier expansion can never alter paths or environment values.
+/// Rejects NUL, CR, and LF bytes (`CS-34`); escapes `\` as `\\`, `"` as `\"`, `%` as `%%`, and
+/// `$` as `$$` so neither systemd specifier expansion nor `$VAR`/`${VAR}` expansion inside double
+/// quotes can alter command words.
 pub fn quote_systemd_word(value: &str) -> Result<String, SessionOpsError> {
     validate_no_control_chars("systemd_word", value)?;
+    let mut out = String::with_capacity(value.len().saturating_add(2));
+    out.push('"');
+    for ch in value.chars() {
+        match ch {
+            '\\' => out.push_str("\\\\"),
+            '"' => out.push_str("\\\""),
+            '%' => out.push_str("%%"),
+            '$' => out.push_str("$$"),
+            other => out.push(other),
+        }
+    }
+    out.push('"');
+    Ok(out)
+}
+
+/// Quote one `systemd` `Environment=KEY=VALUE` assignment word.
+///
+/// Per `systemd.exec(5)`, `Environment=` expands specifiers (`%`) and C-style double-quote
+/// escapes (`\\`, `\"`), but does NOT expand `$` (doubling `$` would corrupt literal values).
+fn quote_systemd_env_assignment(value: &str) -> Result<String, SessionOpsError> {
+    validate_no_control_chars("systemd_environment", value)?;
     let mut out = String::with_capacity(value.len().saturating_add(2));
     out.push('"');
     for ch in value.chars() {
@@ -30,6 +52,46 @@ pub fn quote_systemd_word(value: &str) -> Result<String, SessionOpsError> {
     Ok(out)
 }
 
+/// Format an unquoted single-line `systemd` directive value (such as `Description=`), guarding
+/// against trailing `\` line continuation and specifier injection.
+fn format_systemd_unquoted_line(
+    field: &'static str,
+    value: &str,
+) -> Result<String, SessionOpsError> {
+    validate_no_control_chars(field, value)?;
+    if value.trim_end().ends_with('\\') {
+        return Err(SessionOpsError::SecurityPolicy(format!(
+            "systemd field `{field}` ends with `\\` which triggers unit line continuation"
+        )));
+    }
+    Ok(value.replace('%', "%%"))
+}
+
+/// Format `WorkingDirectory=` for `systemd.exec(5)`.
+///
+/// `WorkingDirectory=` MUST NOT be quoted; it accepts an unquoted Unix absolute path with `%`
+/// specifiers escaped as `%%` and no trailing `\` line continuation or trailing whitespace.
+fn format_systemd_working_directory(value: &str) -> Result<String, SessionOpsError> {
+    validate_no_control_chars("working_directory", value)?;
+    if !value.starts_with('/') {
+        return Err(SessionOpsError::InvalidInput(
+            "systemd WorkingDirectory= must be an absolute Unix path starting with `/`".to_owned(),
+        ));
+    }
+    if value.trim_end() != value {
+        return Err(SessionOpsError::SecurityPolicy(
+            "systemd WorkingDirectory= must not contain trailing whitespace".to_owned(),
+        ));
+    }
+    if value.ends_with('\\') {
+        return Err(SessionOpsError::SecurityPolicy(
+            "systemd WorkingDirectory= must not end with `\\` (line continuation hazard)"
+                .to_owned(),
+        ));
+    }
+    Ok(value.replace('%', "%%"))
+}
+
 /// Render a Linux `systemd --user` service unit file from `manifest`.
 pub fn render_systemd_unit(
     manifest: &ServiceManifest,
@@ -37,7 +99,14 @@ pub fn render_systemd_unit(
     manifest.validate()?;
 
     let exec_str = path_to_utf8_strict("executable", &manifest.executable)?;
+    if !exec_str.starts_with('/') {
+        return Err(SessionOpsError::InvalidInput(
+            "systemd ExecStart= executable must be an absolute Unix path starting with `/`"
+                .to_owned(),
+        ));
+    }
     let workdir_str = path_to_utf8_strict("working_directory", &manifest.working_directory)?;
+    let formatted_workdir = format_systemd_working_directory(workdir_str)?;
 
     let mut command_words = Vec::with_capacity(manifest.arguments.len().saturating_add(1));
     command_words.push(quote_systemd_word(exec_str)?);
@@ -49,11 +118,11 @@ pub fn render_systemd_unit(
         .profile
         .as_deref()
         .map_or_default(|prof| format!(", profile {prof}"));
-    let description = format!(
+    let raw_description = format!(
         "Oh My Soup persistent terminal ({}{profile_note})",
         manifest.user
-    )
-    .replace('%', "%%");
+    );
+    let description = format_systemd_unquoted_line("description", &raw_description)?;
 
     let mut lines = vec![
         "[Unit]".to_owned(),
@@ -67,12 +136,15 @@ pub fn render_systemd_unit(
         "[Service]".to_owned(),
         "Type=simple".to_owned(),
         format!("ExecStart={}", command_words.join(" ")),
-        format!("WorkingDirectory={}", quote_systemd_word(workdir_str)?),
+        format!("WorkingDirectory={formatted_workdir}"),
     ];
 
     for (key, val) in &manifest.environment {
         let assignment = format!("{key}={val}");
-        lines.push(format!("Environment={}", quote_systemd_word(&assignment)?));
+        lines.push(format!(
+            "Environment={}",
+            quote_systemd_env_assignment(&assignment)?
+        ));
     }
 
     lines.extend([
@@ -155,7 +227,7 @@ pub fn parse_systemd_exec_start(unit_content: &str) -> Option<Vec<String>> {
                 bare.push(next);
                 chars.next();
             }
-            words.push(bare.replace("%%", "%"));
+            words.push(unescape_systemd_exec_tokens(&bare));
             continue;
         }
         let mut word = String::new();
@@ -171,7 +243,21 @@ pub fn parse_systemd_exec_start(unit_content: &str) -> Option<Vec<String>> {
                 word.push(inner);
             }
         }
-        words.push(word.replace("%%", "%"));
+        words.push(unescape_systemd_exec_tokens(&word));
     }
     if words.is_empty() { None } else { Some(words) }
+}
+
+fn unescape_systemd_exec_tokens(word: &str) -> String {
+    let mut out = String::with_capacity(word.len());
+    let mut chars = word.chars().peekable();
+    while let Some(ch) = chars.next() {
+        if (ch == '%' || ch == '$') && chars.peek() == Some(&ch) {
+            chars.next();
+            out.push(ch);
+        } else {
+            out.push(ch);
+        }
+    }
+    out
 }

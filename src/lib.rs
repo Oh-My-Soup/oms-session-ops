@@ -65,17 +65,19 @@ pub use service_host::{
     MAX_SERVICE_ARGUMENTS, MAX_SERVICE_ENV_VARS, MAX_STOP_GRACE_SECONDS, ServiceAction,
     ServiceCliOptions, ServiceHostStatus, ServiceLifecycleCommands, ServiceManifest,
     ServiceRuntimeState, TargetServicePlatform, WINSW_PINNED_SHA256, WINSW_PINNED_VERSION,
-    WindowsServiceAccount, generate_service_unit, parse_service_cli_args, parse_systemd_exec_start,
-    quote_systemd_word, quote_windows_command_arg, render_launchd_plist, render_systemd_unit,
-    render_winsw_xml, verify_winsw_binary_sha256,
+    WindowsServiceAccount, generate_service_unit, launchd_lifecycle_commands,
+    parse_service_cli_args, parse_systemd_exec_start, quote_systemd_word,
+    quote_windows_command_arg, render_launchd_plist, render_systemd_unit, render_winsw_xml,
+    verify_winsw_binary_sha256,
 };
 pub use skills::{
     InstallSkillOptions, InstalledSkillRecord, InstalledSkillSummary, MAX_FRONTMATTER_BYTES,
-    MAX_FRONTMATTER_LIST_ITEMS, MAX_INSTALLED_SKILLS, MAX_SKILL_BUNDLE_FILES,
-    MAX_SKILL_BUNDLE_TOTAL_BYTES, MAX_SKILL_DESCRIPTION_BYTES, MAX_SKILL_FILE_BYTES,
-    ParsedSkillDocument, SKILL_ENTRYPOINT_FILENAME, SKILL_REGISTRY_FILENAME, SkillBundle,
-    SkillCliAction, SkillFrontmatter, SkillInspection, SkillIntegrityStatus, SkillRegistryManager,
-    SkillSource, compute_skill_bundle_digest, parse_skill_cli_args, parse_skill_markdown,
+    MAX_FRONTMATTER_LIST_ITEMS, MAX_INSTALLED_SKILLS, MAX_SKILL_BUNDLE_DEPTH,
+    MAX_SKILL_BUNDLE_FILES, MAX_SKILL_BUNDLE_TOTAL_BYTES, MAX_SKILL_DESCRIPTION_BYTES,
+    MAX_SKILL_FILE_BYTES, ParsedSkillDocument, SKILL_ENTRYPOINT_FILENAME, SKILL_REGISTRY_FILENAME,
+    SkillBundle, SkillCliAction, SkillFrontmatter, SkillInspection, SkillIntegrityStatus,
+    SkillRegistryManager, SkillSource, compute_skill_bundle_digest, parse_skill_cli_args,
+    parse_skill_markdown,
 };
 pub use types::{
     ForeignSource, ImportedBranch, ImportedBranchId, ImportedMessage, ImportedMessageId,

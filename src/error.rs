@@ -1,5 +1,7 @@
 //! Error types and secret-redacting diagnostic sanitization (`CS-54`, `CS-56`, `R19`).
 
+use std::fmt;
+
 use thiserror::Error;
 
 /// Maximum byte length retained in any error diagnostic message (`CS-37`).
@@ -9,10 +11,14 @@ pub const MAX_ERROR_DIAGNOSTIC_BYTES: usize = 4_096;
 pub const REDACTED_SECRET_PLACEHOLDER: &str = "[REDACTED]";
 
 /// Unified error type for `oms-session-ops` operations.
-#[derive(Debug, Error)]
+///
+/// Both [`fmt::Display`] and [`fmt::Debug`] sanitize inner diagnostic strings through
+/// [`redact_diagnostic_text`] so credentials, tokens, and signed URLs never leak via `{}` or
+/// `{:?}` (`CS-54`, `CS-55`, `R19`).
+#[derive(Error)]
 pub enum SessionOpsError {
     /// A typed identifier failed validation.
-    #[error("invalid identifier for `{field}`: {reason}")]
+    #[error("invalid identifier for `{field}`: {}", redact_diagnostic_text(reason))]
     InvalidIdentifier {
         /// Name of the identifier field.
         field: &'static str,
@@ -76,6 +82,72 @@ pub enum SessionOpsError {
     ArithmeticOverflow(&'static str),
 }
 
+impl fmt::Debug for SessionOpsError {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::InvalidIdentifier { field, reason } => formatter
+                .debug_struct("InvalidIdentifier")
+                .field("field", field)
+                .field("reason", &redact_diagnostic_text(reason))
+                .finish(),
+            Self::InvalidInput(msg) => formatter
+                .debug_tuple("InvalidInput")
+                .field(&redact_diagnostic_text(msg))
+                .finish(),
+            Self::LimitExceeded {
+                resource,
+                observed,
+                max,
+            } => formatter
+                .debug_struct("LimitExceeded")
+                .field("resource", resource)
+                .field("observed", observed)
+                .field("max", max)
+                .finish(),
+            Self::Parse(msg) => formatter
+                .debug_tuple("Parse")
+                .field(&redact_diagnostic_text(msg))
+                .finish(),
+            Self::SecurityPolicy(msg) => formatter
+                .debug_tuple("SecurityPolicy")
+                .field(&redact_diagnostic_text(msg))
+                .finish(),
+            Self::IntegrityMismatch(msg) => formatter
+                .debug_tuple("IntegrityMismatch")
+                .field(&redact_diagnostic_text(msg))
+                .finish(),
+            Self::NotFound(msg) => formatter
+                .debug_tuple("NotFound")
+                .field(&redact_diagnostic_text(msg))
+                .finish(),
+            Self::AlreadyExists(msg) => formatter
+                .debug_tuple("AlreadyExists")
+                .field(&redact_diagnostic_text(msg))
+                .finish(),
+            Self::Confinement(msg) => formatter
+                .debug_tuple("Confinement")
+                .field(&redact_diagnostic_text(msg))
+                .finish(),
+            Self::Io(msg) => formatter
+                .debug_tuple("Io")
+                .field(&redact_diagnostic_text(msg))
+                .finish(),
+            Self::Sqlite(msg) => formatter
+                .debug_tuple("Sqlite")
+                .field(&redact_diagnostic_text(msg))
+                .finish(),
+            Self::Network(msg) => formatter
+                .debug_tuple("Network")
+                .field(&redact_diagnostic_text(msg))
+                .finish(),
+            Self::ArithmeticOverflow(op) => formatter
+                .debug_tuple("ArithmeticOverflow")
+                .field(op)
+                .finish(),
+        }
+    }
+}
+
 impl From<std::io::Error> for SessionOpsError {
     fn from(error: std::io::Error) -> Self {
         Self::Io(redact_diagnostic_text(&error.to_string()))
@@ -100,8 +172,8 @@ impl From<oms_platform_fs_safe::WorkspacePathError> for SessionOpsError {
     }
 }
 
-/// Known credential prefixes scrubbed from diagnostics (`CS-54`, `R19`).
-const SECRET_PREFIXES: &[&str] = &[
+/// High-confidence credential prefixes requiring only a short payload suffix.
+const UNAMBIGUOUS_SECRET_PREFIXES: &[&str] = &[
     "ghp_",
     "gho_",
     "ghu_",
@@ -110,27 +182,38 @@ const SECRET_PREFIXES: &[&str] = &[
     "github_pat_",
     "sk-ant-",
     "sk-proj-",
-    "sk-",
-    "AIza",
-    "AKIA",
-    "ASIA",
     "xoxb-",
     "xoxp-",
     "xoxa-",
     "glpat-",
+    "npm_",
+    "eyJhbGciOi",
 ];
 
-/// Header names whose values are scrubbed in diagnostic text.
+/// Shorter credential prefixes requiring at least 12 total bytes to avoid benign false positives.
+const GENERAL_SECRET_PREFIXES: &[&str] = &["sk-", "AIza", "AKIA", "ASIA"];
+
+/// Header prefixes whose values are scrubbed in diagnostic text (bare or JSON-quoted).
 const SECRET_HEADERS: &[&str] = &[
     "authorization:",
     "proxy-authorization:",
     "cookie:",
     "set-cookie:",
     "x-api-key:",
+    "\"authorization\":",
+    "'authorization':",
+    "\"proxy-authorization\":",
+    "'proxy-authorization':",
+    "\"cookie\":",
+    "'cookie':",
+    "\"set-cookie\":",
+    "'set-cookie':",
+    "\"x-api-key\":",
+    "'x-api-key':",
 ];
 
-/// Scrub embedded credentials, authorization headers, and well-known token prefixes from error text,
-/// and clamp output length to [`MAX_ERROR_DIAGNOSTIC_BYTES`].
+/// Scrub embedded credentials, authorization headers, signed URL parameters, and well-known token
+/// prefixes from error text, and clamp output length to [`MAX_ERROR_DIAGNOSTIC_BYTES`].
 pub fn redact_diagnostic_text(raw: &str) -> String {
     let mut output = String::with_capacity(raw.len().min(MAX_ERROR_DIAGNOSTIC_BYTES));
     for (line_idx, line) in raw.lines().enumerate() {
@@ -148,23 +231,41 @@ pub fn redact_diagnostic_text(raw: &str) -> String {
 
 fn redact_line_secrets(line: &str) -> String {
     let lower = line.to_ascii_lowercase();
+    let mut earliest_header: Option<(usize, usize)> = None;
     for header in SECRET_HEADERS {
         if let Some(pos) = lower.find(header) {
             let prefix_len = pos.saturating_add(header.len());
-            if let Some((head, _)) = line.split_at_checked(prefix_len) {
-                return format!("{head} {REDACTED_SECRET_PLACEHOLDER}");
+            if earliest_header.is_none_or(|(best_pos, _)| pos < best_pos) {
+                earliest_header = Some((pos, prefix_len));
             }
         }
     }
+    if let Some((pos, prefix_len)) = earliest_header {
+        if let (Some((before, _)), Some((_, from_pos))) =
+            (line.split_at_checked(pos), line.split_at_checked(pos))
+        {
+            let header_len = prefix_len.saturating_sub(pos);
+            if let Some((header_slice, _)) = from_pos.split_at_checked(header_len) {
+                let scrubbed_before = redact_line_tokens(before);
+                if scrubbed_before.is_empty() {
+                    return format!("{header_slice} {REDACTED_SECRET_PLACEHOLDER}");
+                }
+                return format!("{scrubbed_before} {header_slice} {REDACTED_SECRET_PLACEHOLDER}");
+            }
+        }
+    }
+    redact_line_tokens(line)
+}
 
+fn redact_line_tokens(segment: &str) -> String {
     let mut tokens = Vec::new();
-    let mut iter = line.split_whitespace().peekable();
+    let mut iter = segment.split_whitespace().peekable();
     while let Some(word) = iter.next() {
-        let lower_word = word.to_ascii_lowercase();
-        if lower_word == "bearer" || lower_word == "basic" {
+        if is_auth_scheme_token(word) {
             tokens.push(word.to_owned());
-            if iter.next().is_some() {
-                tokens.push(REDACTED_SECRET_PLACEHOLDER.to_owned());
+            if let Some(next_word) = iter.next() {
+                let (lead, _, trail) = peel_diag_punctuation(next_word);
+                tokens.push(format!("{lead}{REDACTED_SECRET_PLACEHOLDER}{trail}"));
             }
             continue;
         }
@@ -173,41 +274,205 @@ fn redact_line_secrets(line: &str) -> String {
     tokens.join(" ")
 }
 
-fn redact_token(token: &str) -> String {
-    if let Some(redacted_url) = redact_url_userinfo(token) {
-        return redacted_url;
-    }
-    if SECRET_PREFIXES.iter().any(|prefix| token.contains(prefix)) {
-        return REDACTED_SECRET_PLACEHOLDER.to_owned();
-    }
-    if let Some((key, val)) = token.split_once('=') {
-        let lower_key = key.to_ascii_lowercase();
-        if !val.is_empty()
-            && (lower_key.contains("token")
-                || lower_key.contains("secret")
-                || lower_key.contains("password")
-                || lower_key.contains("passwd")
-                || lower_key.contains("api_key")
-                || lower_key.contains("apikey"))
-        {
-            return format!("{key}={REDACTED_SECRET_PLACEHOLDER}");
-        }
-    }
-    token.to_owned()
+fn is_auth_scheme_token(word: &str) -> bool {
+    let inner = word
+        .trim_start_matches(['"', '\'', '`', '(', '[', '{'])
+        .trim_end_matches(['"', '\'', '`', ':', ',', ';', ')', ']', '}']);
+    inner.eq_ignore_ascii_case("bearer") || inner.eq_ignore_ascii_case("basic")
 }
 
-fn redact_url_userinfo(token: &str) -> Option<String> {
-    let scheme_end = token.find("://")?;
+fn redact_token(token: &str) -> String {
+    let (lead, core, trail) = peel_diag_punctuation(token);
+    if core.is_empty() {
+        return token.to_owned();
+    }
+    let replaced = redact_core_token(core);
+    format!("{lead}{replaced}{trail}")
+}
+
+fn redact_core_token(core: &str) -> String {
+    if let Some(redacted_url) = redact_url_secrets(core) {
+        return redacted_url;
+    }
+    if has_secret_token_prefix(core) {
+        return REDACTED_SECRET_PLACEHOLDER.to_owned();
+    }
+    if let Some(query_body) = core.strip_prefix('?') {
+        if query_body.contains('=') {
+            return format!("?{}", redact_query_string(query_body));
+        }
+    }
+    if core.contains('&') && core.contains('=') {
+        return redact_query_string(core);
+    }
+    if let Some((key, val)) = core.split_once('=') {
+        if !val.is_empty() {
+            return redact_key_value(key, val);
+        }
+    }
+    core.to_owned()
+}
+
+fn redact_url_secrets(core: &str) -> Option<String> {
+    let scheme_end = core.find("://")?;
+    let (scheme, _) = core.split_at_checked(scheme_end)?;
+    if scheme.is_empty()
+        || !scheme
+            .as_bytes()
+            .first()
+            .is_some_and(u8::is_ascii_alphabetic)
+        || !scheme
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'+' | b'-' | b'.'))
+    {
+        return None;
+    }
+
     let after_scheme_offset = scheme_end.checked_add(3)?;
-    let (scheme_prefix, rest) = token.split_at_checked(after_scheme_offset)?;
+    let (scheme_prefix, rest) = core.split_at_checked(after_scheme_offset)?;
     let authority_end = rest.find(['/', '?', '#']).unwrap_or(rest.len());
-    let (authority, suffix) = rest.split_at_checked(authority_end)?;
-    let at_pos = authority.rfind('@')?;
-    let host_offset = at_pos.checked_add(1)?;
-    let (_, host) = authority.split_at_checked(host_offset)?;
-    Some(format!(
-        "{scheme_prefix}{REDACTED_SECRET_PLACEHOLDER}@{host}{suffix}"
-    ))
+    let (authority, after_authority) = rest.split_at_checked(authority_end)?;
+
+    let safe_authority = if let Some(at_pos) = authority.rfind('@') {
+        let host_offset = at_pos.checked_add(1)?;
+        let (_, host) = authority.split_at_checked(host_offset)?;
+        format!("{REDACTED_SECRET_PLACEHOLDER}@{host}")
+    } else {
+        authority.to_owned()
+    };
+
+    let (path_and_query, fragment) = match after_authority.split_once('#') {
+        Some((before_hash, frag)) => (before_hash, Some(frag)),
+        None => (after_authority, None),
+    };
+    let (path, query) = match path_and_query.split_once('?') {
+        Some((path_part, query_part)) => (path_part, Some(query_part)),
+        None => (path_and_query, None),
+    };
+
+    let mut out = format!("{scheme_prefix}{safe_authority}{path}");
+    if let Some(query_str) = query {
+        out.push('?');
+        out.push_str(&redact_query_string(query_str));
+    }
+    if let Some(frag_str) = fragment {
+        out.push('#');
+        if frag_str.contains('=') {
+            out.push_str(&redact_query_string(frag_str));
+        } else if has_secret_token_prefix(frag_str) {
+            out.push_str(REDACTED_SECRET_PLACEHOLDER);
+        } else {
+            out.push_str(frag_str);
+        }
+    }
+    Some(out)
+}
+
+fn redact_query_string(query: &str) -> String {
+    let mut parts = Vec::new();
+    for segment in query.split('&') {
+        if let Some((key, val)) = segment.split_once('=') {
+            if !val.is_empty() {
+                parts.push(redact_key_value(key, val));
+                continue;
+            }
+        }
+        if has_secret_token_prefix(segment) {
+            parts.push(REDACTED_SECRET_PLACEHOLDER.to_owned());
+        } else {
+            parts.push(segment.to_owned());
+        }
+    }
+    parts.join("&")
+}
+
+fn redact_key_value(key: &str, val: &str) -> String {
+    let (open_q, inner_val, close_q) = peel_outer_quotes(val);
+    if is_sensitive_param_key(key) {
+        return format!("{key}={open_q}{REDACTED_SECRET_PLACEHOLDER}{close_q}");
+    }
+    if let Some(redacted_url) = redact_url_secrets(inner_val) {
+        return format!("{key}={open_q}{redacted_url}{close_q}");
+    }
+    if has_secret_token_prefix(inner_val) {
+        return format!("{key}={open_q}{REDACTED_SECRET_PLACEHOLDER}{close_q}");
+    }
+    format!("{key}={val}")
+}
+
+fn is_sensitive_param_key(key: &str) -> bool {
+    let lower = key.trim_start_matches(['?', '-']).to_ascii_lowercase();
+    lower.contains("token")
+        || lower.contains("secret")
+        || lower.contains("password")
+        || lower.contains("passwd")
+        || lower.contains("api_key")
+        || lower.contains("apikey")
+        || lower.contains("api-key")
+        || lower.contains("credential")
+        || lower.contains("signature")
+        || lower.contains("x-amz-signature")
+        || lower.contains("x-amz-credential")
+        || lower.contains("x-amz-security-token")
+        || lower.contains("private_key")
+        || lower.contains("private-key")
+        || lower.contains("access_key")
+        || lower.contains("access-key")
+        || lower.contains("cookie")
+        || lower.contains("authorization")
+        || lower.contains("bearer")
+        || matches!(lower.as_str(), "auth" | "sig" | "key" | "jwt")
+}
+
+fn has_secret_token_prefix(core: &str) -> bool {
+    if UNAMBIGUOUS_SECRET_PREFIXES
+        .iter()
+        .any(|prefix| core.starts_with(prefix) && core.len() >= prefix.len().saturating_add(3))
+    {
+        return true;
+    }
+    core.len() >= 12
+        && GENERAL_SECRET_PREFIXES
+            .iter()
+            .any(|prefix| core.starts_with(prefix))
+}
+
+fn peel_diag_punctuation(word: &str) -> (&str, &str, &str) {
+    let lead_bytes: usize = word
+        .chars()
+        .take_while(|ch| matches!(ch, '(' | '[' | '{' | '"' | '\'' | '`' | '<'))
+        .map(char::len_utf8)
+        .sum();
+    let Some((lead, after_lead)) = word.split_at_checked(lead_bytes) else {
+        return ("", word, "");
+    };
+    let trail_bytes: usize = after_lead
+        .chars()
+        .rev()
+        .take_while(|ch| {
+            matches!(
+                ch,
+                ')' | ']' | '}' | '"' | '\'' | '`' | '>' | ',' | ';' | '.' | '!' | ':'
+            )
+        })
+        .map(char::len_utf8)
+        .sum();
+    let core_len = after_lead.len().saturating_sub(trail_bytes);
+    let Some((core, trail)) = after_lead.split_at_checked(core_len) else {
+        return (lead, after_lead, "");
+    };
+    (lead, core, trail)
+}
+
+fn peel_outer_quotes(val: &str) -> (&str, &str, &str) {
+    for quote in ["\"", "'", "`"] {
+        if let Some(after_open) = val.strip_prefix(quote) {
+            if let Some(inner) = after_open.strip_suffix(quote) {
+                return (quote, inner, quote);
+            }
+        }
+    }
+    ("", val, "")
 }
 
 fn truncate_utf8_bytes(text: &str, max_bytes: usize) -> String {

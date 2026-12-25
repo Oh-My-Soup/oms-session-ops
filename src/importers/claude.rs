@@ -653,19 +653,22 @@ fn unique_message_id(
     base: &str,
     used: &mut HashSet<String>,
 ) -> Result<ImportedMessageId, SessionOpsError> {
-    let cleaned: String = base
-        .chars()
-        .filter(|ch| !ch.is_control())
-        .take(200)
-        .collect();
-    let mut candidate = if cleaned.is_empty() {
-        "claude-msg".to_owned()
-    } else {
-        cleaned
-    };
+    let mut cleaned = String::new();
+    for ch in base.trim().chars() {
+        if ch.is_control() {
+            continue;
+        }
+        if cleaned.len().saturating_add(ch.len_utf8()) > 200 {
+            break;
+        }
+        cleaned.push(ch);
+    }
+    let stem = cleaned.trim();
+    let stem = if stem.is_empty() { "claude-msg" } else { stem };
+    let mut candidate = stem.to_owned();
     let mut suffix: usize = 2;
     while !used.insert(candidate.clone()) {
-        candidate = format!("{base}-{suffix}");
+        candidate = format!("{stem}-{suffix}");
         suffix = suffix
             .checked_add(1)
             .ok_or(SessionOpsError::ArithmeticOverflow("unique_message_id"))?;

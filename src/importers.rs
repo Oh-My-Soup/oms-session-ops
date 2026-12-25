@@ -12,10 +12,10 @@ use std::{
     collections::{BTreeMap, HashMap},
     fs::{self, File},
     io::Read,
-    path::Path,
+    path::{Component, Path, PathBuf},
 };
 
-use oms_platform_fs_safe::ConfinedRoot;
+use oms_platform_fs_safe::{ConfinedRoot, FsSafeError};
 use serde_json::Value;
 
 use crate::{
@@ -137,28 +137,17 @@ pub fn import_session_from_path(
     file_path: &Path,
     limits: &ImportLimits,
 ) -> Result<ImportedSession, SessionOpsError> {
-    let meta = fs::symlink_metadata(file_path)?;
-    if meta.file_type().is_symlink() {
-        return Err(SessionOpsError::SecurityPolicy(
-            "refusing to import session transcript through a symbolic link".to_owned(),
-        ));
-    }
-    if !meta.file_type().is_file() {
-        return Err(SessionOpsError::InvalidInput(
-            "session transcript path must refer to a regular file".to_owned(),
-        ));
-    }
+    let (mut file, file_size) = open_regular_file_no_symlinks(file_path)?;
     let max_u64 = u64::try_from(limits.max_input_bytes).unwrap_or(u64::MAX);
-    if meta.len() > max_u64 {
+    if file_size > max_u64 {
         return Err(SessionOpsError::LimitExceeded {
             resource: "import_input_bytes",
-            observed: meta.len(),
+            observed: file_size,
             max: max_u64,
         });
     }
 
     let read_cap = max_u64.saturating_add(1);
-    let mut file = File::open(file_path)?;
     let mut buf = Vec::new();
     file.by_ref().take(read_cap).read_to_end(&mut buf)?;
     if buf.len() > limits.max_input_bytes {
@@ -180,6 +169,128 @@ pub fn import_session_from_path(
         fallback_timestamp_ms: 0,
     };
     import_session_from_bytes(source, &buf, limits, &hint)
+}
+
+/// Open a regular file for reading without following symlinks at the target or its parent
+/// directories, returning the open handle and its size via `fstat` (`CS-34`).
+pub(crate) fn open_regular_file_no_symlinks(
+    file_path: &Path,
+) -> Result<(File, u64), SessionOpsError> {
+    let file_name = file_path
+        .file_name()
+        .and_then(|name| name.to_str())
+        .ok_or_else(|| {
+            SessionOpsError::InvalidInput(
+                "transcript path must end with a valid UTF-8 file name".to_owned(),
+            )
+        })?;
+
+    if file_path.is_relative() {
+        if let Some(rel_slash) = clean_relative_slash_path(file_path) {
+            let root = ConfinedRoot::open(Path::new(".")).map_err(map_confined_open_error)?;
+            let file = root
+                .open_file_readonly(&rel_slash)
+                .map_err(map_confined_open_error)?;
+            let size = file.metadata()?.len();
+            return Ok((file, size));
+        }
+    }
+
+    let parent = file_path
+        .parent()
+        .filter(|dir| !dir.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    reject_symlink_ancestors(parent)?;
+
+    let root = ConfinedRoot::open(parent).map_err(map_confined_open_error)?;
+    let file = root
+        .open_file_readonly(file_name)
+        .map_err(map_confined_open_error)?;
+    let size = file.metadata()?.len();
+    Ok((file, size))
+}
+
+fn clean_relative_slash_path(path: &Path) -> Option<String> {
+    let mut parts = Vec::new();
+    for component in path.components() {
+        match component {
+            Component::CurDir => {}
+            Component::Normal(seg) => {
+                let text = seg.to_str()?;
+                if text.is_empty() {
+                    return None;
+                }
+                parts.push(text);
+            }
+            Component::ParentDir | Component::RootDir | Component::Prefix(_) => return None,
+        }
+    }
+    if parts.is_empty() {
+        None
+    } else {
+        Some(parts.join("/"))
+    }
+}
+
+fn reject_symlink_ancestors(dir: &Path) -> Result<(), SessionOpsError> {
+    let mut acc = PathBuf::new();
+    let mut depth_after_root: usize = 0;
+    for component in dir.components() {
+        match component {
+            Component::Prefix(_) | Component::RootDir => {
+                acc.push(component.as_os_str());
+            }
+            Component::CurDir => {
+                if acc.as_os_str().is_empty() {
+                    acc.push(".");
+                }
+            }
+            Component::ParentDir => {
+                acc.push("..");
+                depth_after_root = depth_after_root.saturating_add(1);
+                check_not_symlink_dir(&acc, depth_after_root)?;
+            }
+            Component::Normal(seg) => {
+                acc.push(seg);
+                depth_after_root = depth_after_root.saturating_add(1);
+                check_not_symlink_dir(&acc, depth_after_root)?;
+            }
+        }
+    }
+    Ok(())
+}
+
+fn check_not_symlink_dir(path: &Path, depth_after_root: usize) -> Result<(), SessionOpsError> {
+    // On macOS, `/var`, `/tmp`, and `/etc` are immutable OS symlinks to `/private/*`.
+    #[cfg(target_os = "macos")]
+    if depth_after_root == 1
+        && (path == Path::new("/var") || path == Path::new("/tmp") || path == Path::new("/etc"))
+    {
+        return Ok(());
+    }
+    let _ = depth_after_root;
+    let meta = fs::symlink_metadata(path)?;
+    if meta.file_type().is_symlink() {
+        return Err(SessionOpsError::SecurityPolicy(
+            "refusing to access transcript through a symbolic link parent directory".to_owned(),
+        ));
+    }
+    Ok(())
+}
+
+fn map_confined_open_error(error: FsSafeError) -> SessionOpsError {
+    match error {
+        FsSafeError::SymlinkBlocked { .. } => SessionOpsError::SecurityPolicy(
+            "refusing to access transcript through a symbolic link".to_owned(),
+        ),
+        FsSafeError::NotARegularFile { .. } | FsSafeError::NotADirectory { .. } => {
+            SessionOpsError::InvalidInput(
+                "transcript path must refer to a regular file inside a real directory".to_owned(),
+            )
+        }
+        FsSafeError::Io { source, .. } => SessionOpsError::from(source),
+        other => SessionOpsError::from(other),
+    }
 }
 
 /// Import a session transcript strictly confined under `root` via [`ConfinedRoot`].
@@ -267,7 +378,7 @@ fn parse_bounded_json_records(
         return Ok(Vec::new());
     }
 
-    // Support both JSON array / wrapped object documents and standard JSONL streams.
+    // 1. JSON array transcript document (single-line or pretty-printed).
     if trimmed.starts_with('[') {
         let parsed: Value = serde_json::from_str(trimmed).map_err(|err| {
             SessionOpsError::Parse(format!("invalid JSON array transcript: {err}"))
@@ -297,6 +408,16 @@ fn parse_bounded_json_records(
         return Ok(records);
     }
 
+    // 2. Single multi-line pretty-printed JSON object (including `{"entries": [...]}` wrapper).
+    if trimmed.contains('\n') && trimmed.starts_with('{') {
+        if let Ok(parsed) = serde_json::from_str::<Value>(trimmed) {
+            let mut records = Vec::new();
+            push_parsed_json_object(parsed, 1, true, limits, &mut records)?;
+            return Ok(records);
+        }
+    }
+
+    // 3. Standard line-delimited JSONL stream.
     let mut records = Vec::new();
     let mut non_empty_lines: usize = 0;
     for (idx, raw_line) in input.lines().enumerate() {
@@ -322,36 +443,80 @@ fn parse_bounded_json_records(
             });
         }
         if let Ok(parsed) = serde_json::from_str::<Value>(line) {
-            if let Some(entries) = parsed.get("entries").and_then(Value::as_array) {
-                if non_empty_lines == 1 && parsed.get("type").is_none() {
-                    for (sub_idx, item) in entries.iter().enumerate() {
-                        if sub_idx >= limits.max_lines {
-                            return Err(SessionOpsError::LimitExceeded {
-                                resource: "import_records",
-                                observed: u64::try_from(sub_idx.saturating_add(1))
-                                    .unwrap_or(u64::MAX),
-                                max: u64::try_from(limits.max_lines).unwrap_or(u64::MAX),
-                            });
-                        }
-                        if item.is_object() {
-                            records.push(IndexedRecord {
-                                line_number: sub_idx.saturating_add(1),
-                                value: item.clone(),
-                            });
-                        }
-                    }
-                    continue;
-                }
-            }
-            if parsed.is_object() {
-                records.push(IndexedRecord {
-                    line_number: idx.saturating_add(1),
-                    value: parsed,
-                });
-            }
+            push_parsed_json_object(
+                parsed,
+                idx.saturating_add(1),
+                non_empty_lines == 1,
+                limits,
+                &mut records,
+            )?;
         }
     }
+
+    // 4. Stream of multiple concatenated multi-line pretty-printed JSON objects.
+    if records.is_empty() && trimmed.starts_with('{') {
+        let mut object_ordinal: usize = 0;
+        for parsed_result in serde_json::Deserializer::from_str(trimmed).into_iter::<Value>() {
+            let Ok(parsed) = parsed_result else {
+                break;
+            };
+            object_ordinal = object_ordinal
+                .checked_add(1)
+                .ok_or(SessionOpsError::ArithmeticOverflow("import_record_count"))?;
+            if object_ordinal > limits.max_lines {
+                return Err(SessionOpsError::LimitExceeded {
+                    resource: "import_records",
+                    observed: u64::try_from(object_ordinal).unwrap_or(u64::MAX),
+                    max: u64::try_from(limits.max_lines).unwrap_or(u64::MAX),
+                });
+            }
+            push_parsed_json_object(
+                parsed,
+                object_ordinal,
+                object_ordinal == 1,
+                limits,
+                &mut records,
+            )?;
+        }
+    }
+
     Ok(records)
+}
+
+fn push_parsed_json_object(
+    parsed: Value,
+    line_number: usize,
+    allow_entries_wrapper: bool,
+    limits: &ImportLimits,
+    records: &mut Vec<IndexedRecord>,
+) -> Result<(), SessionOpsError> {
+    if allow_entries_wrapper && parsed.get("type").is_none() {
+        if let Some(entries) = parsed.get("entries").and_then(Value::as_array) {
+            for (sub_idx, item) in entries.iter().enumerate() {
+                if sub_idx >= limits.max_lines {
+                    return Err(SessionOpsError::LimitExceeded {
+                        resource: "import_records",
+                        observed: u64::try_from(sub_idx.saturating_add(1)).unwrap_or(u64::MAX),
+                        max: u64::try_from(limits.max_lines).unwrap_or(u64::MAX),
+                    });
+                }
+                if item.is_object() {
+                    records.push(IndexedRecord {
+                        line_number: sub_idx.saturating_add(1),
+                        value: item.clone(),
+                    });
+                }
+            }
+            return Ok(());
+        }
+    }
+    if parsed.is_object() {
+        records.push(IndexedRecord {
+            line_number,
+            value: parsed,
+        });
+    }
+    Ok(())
 }
 
 /// Enforce the per-message content byte limit (`CS-37`).
@@ -375,13 +540,17 @@ pub(crate) fn sanitize_session_id(
     fallback_prefix: &str,
 ) -> Result<ImportedSessionId, SessionOpsError> {
     if let Some(candidate) = raw {
-        let cleaned: String = candidate
-            .trim()
-            .chars()
-            .filter(|ch| !ch.is_control() && !matches!(ch, '/' | '\\'))
-            .take(128)
-            .collect();
-        let cleaned = cleaned.replace("..", "_");
+        let mut cleaned = String::new();
+        for ch in candidate.trim().chars() {
+            if ch.is_control() || matches!(ch, '/' | '\\') {
+                continue;
+            }
+            if cleaned.len().saturating_add(ch.len_utf8()) > 128 {
+                break;
+            }
+            cleaned.push(ch);
+        }
+        let cleaned = cleaned.replace("..", "_").trim().to_owned();
         if let Ok(valid) = ImportedSessionId::new(cleaned) {
             return Ok(valid);
         }
@@ -391,14 +560,18 @@ pub(crate) fn sanitize_session_id(
 
 /// Construct a valid [`ImportedBranchId`] from a sanitized branch label.
 pub(crate) fn make_branch_id(label: &str) -> Result<ImportedBranchId, SessionOpsError> {
-    let cleaned: String = label
-        .trim()
-        .chars()
-        .filter(|ch| !ch.is_control() && !matches!(ch, '/' | '\\'))
-        .take(96)
-        .collect();
-    let cleaned = cleaned.replace("..", "_");
-    let normalized = if cleaned.is_empty() {
+    let mut cleaned = String::new();
+    for ch in label.trim().chars() {
+        if ch.is_control() || matches!(ch, '/' | '\\') {
+            continue;
+        }
+        if cleaned.len().saturating_add(ch.len_utf8()) > 96 {
+            break;
+        }
+        cleaned.push(ch);
+    }
+    let cleaned = cleaned.replace("..", "_").trim().to_owned();
+    let normalized = if cleaned.is_empty() || cleaned == "." {
         "main".to_owned()
     } else {
         cleaned

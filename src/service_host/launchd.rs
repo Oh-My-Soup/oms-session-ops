@@ -1,5 +1,7 @@
 //! macOS `launchd` user `LaunchAgent` XML property list generator with strict XML escaping.
 
+use std::path::{Path, PathBuf};
+
 use oms_contracts::ContentDigest;
 
 use crate::{
@@ -8,7 +10,55 @@ use crate::{
         GeneratedServiceUnit, ServiceLifecycleCommands, ServiceManifest, TargetServicePlatform,
         escape_xml_text, path_to_utf8_strict,
     },
+    types::ServiceId,
 };
+
+/// Build concrete, shell-free `launchctl` argv vectors for `service_id` targeting `uid` and
+/// `home_dir` (never emitting unexpanded `$UID` or `~/` tokens).
+pub fn launchd_lifecycle_commands(
+    service_id: &ServiceId,
+    uid: u32,
+    home_dir: &Path,
+) -> Result<ServiceLifecycleCommands, SessionOpsError> {
+    let home_str = path_to_utf8_strict("home_dir", home_dir)?;
+    if !home_str.starts_with('/') {
+        return Err(SessionOpsError::InvalidInput(
+            "launchd home_dir must be an absolute Unix path starting with `/`".to_owned(),
+        ));
+    }
+    let label = format!("io.ohmysoup.{}", service_id.as_str());
+    let unit_filename = format!("{label}.plist");
+    let trimmed_home = home_str.trim_end_matches('/');
+    let plist_path = format!("{trimmed_home}/Library/LaunchAgents/{unit_filename}");
+    let domain = format!("gui/{uid}");
+    let service_target = format!("{domain}/{label}");
+
+    Ok(ServiceLifecycleCommands {
+        install: vec![
+            "launchctl".to_owned(),
+            "bootstrap".to_owned(),
+            domain,
+            plist_path,
+        ],
+        start: vec![
+            "launchctl".to_owned(),
+            "kickstart".to_owned(),
+            service_target.clone(),
+        ],
+        stop: vec![
+            "launchctl".to_owned(),
+            "kill".to_owned(),
+            "SIGTERM".to_owned(),
+            service_target.clone(),
+        ],
+        status: vec![
+            "launchctl".to_owned(),
+            "print".to_owned(),
+            service_target.clone(),
+        ],
+        uninstall: vec!["launchctl".to_owned(), "bootout".to_owned(), service_target],
+    })
+}
 
 /// Render a macOS `launchd` `LaunchAgent` XML `.plist` from `manifest`.
 pub fn render_launchd_plist(
@@ -20,8 +70,9 @@ pub fn render_launchd_plist(
     let workdir_str = path_to_utf8_strict("working_directory", &manifest.working_directory)?;
     let log_dir_str = path_to_utf8_strict("log_directory", &manifest.log_directory)?;
     let label = format!("io.ohmysoup.{}", manifest.service_id.as_str());
-    let stdout_log = format!("{log_dir_str}/{}.out.log", manifest.service_id.as_str());
-    let stderr_log = format!("{log_dir_str}/{}.err.log", manifest.service_id.as_str());
+    let log_dir_clean = log_dir_str.trim_end_matches('/');
+    let stdout_log = format!("{log_dir_clean}/{}.out.log", manifest.service_id.as_str());
+    let stderr_log = format!("{log_dir_clean}/{}.err.log", manifest.service_id.as_str());
 
     let mut lines = vec![
         "<?xml version=\"1.0\" encoding=\"UTF-8\"?>".to_owned(),
@@ -83,41 +134,61 @@ pub fn render_launchd_plist(
     let content_digest = ContentDigest::sha256_of(content.as_bytes());
     let unit_filename = format!("{label}.plist");
     let relative_install_path = format!("Library/LaunchAgents/{unit_filename}");
+    let uid = resolve_launchd_uid(manifest);
+    let home_dir = resolve_launchd_home_dir(manifest);
+    let lifecycle_commands = launchd_lifecycle_commands(&manifest.service_id, uid, &home_dir)?;
 
     Ok(GeneratedServiceUnit {
         platform: TargetServicePlatform::LaunchdAgent,
         unit_filename,
-        relative_install_path: relative_install_path.clone(),
+        relative_install_path,
         content,
         content_digest,
-        lifecycle_commands: ServiceLifecycleCommands {
-            install: vec![
-                "launchctl".to_owned(),
-                "bootstrap".to_owned(),
-                "gui/$UID".to_owned(),
-                format!("~/{relative_install_path}"),
-            ],
-            start: vec![
-                "launchctl".to_owned(),
-                "kickstart".to_owned(),
-                format!("gui/$UID/{label}"),
-            ],
-            stop: vec![
-                "launchctl".to_owned(),
-                "kill".to_owned(),
-                "SIGTERM".to_owned(),
-                format!("gui/$UID/{label}"),
-            ],
-            status: vec![
-                "launchctl".to_owned(),
-                "print".to_owned(),
-                format!("gui/$UID/{label}"),
-            ],
-            uninstall: vec![
-                "launchctl".to_owned(),
-                "bootout".to_owned(),
-                format!("gui/$UID/{label}"),
-            ],
-        },
+        lifecycle_commands,
     })
+}
+
+fn resolve_launchd_uid(manifest: &ServiceManifest) -> u32 {
+    if let Some(uid_val) = manifest.environment.get("UID") {
+        if let Ok(parsed) = uid_val.parse::<u32>() {
+            return parsed;
+        }
+    }
+    #[cfg(unix)]
+    {
+        oms_platform_user::unix::effective_user_id()
+    }
+    #[cfg(not(unix))]
+    {
+        501
+    }
+}
+
+fn resolve_launchd_home_dir(manifest: &ServiceManifest) -> PathBuf {
+    if let Some(env_home) = manifest.environment.get("HOME") {
+        if env_home.starts_with('/') {
+            return PathBuf::from(env_home);
+        }
+    }
+    if let Some(user_home) = oms_platform_user::home_dir() {
+        if user_home.to_str().is_some_and(|val| val.starts_with('/')) {
+            return user_home;
+        }
+    }
+    if !manifest.user.is_empty()
+        && !manifest.user.contains('/')
+        && !manifest.user.contains('\\')
+        && !manifest.user.contains("..")
+        && manifest.user != "."
+    {
+        return PathBuf::from(format!("/Users/{}", manifest.user));
+    }
+    if manifest
+        .working_directory
+        .to_str()
+        .is_some_and(|val| val.starts_with('/'))
+    {
+        return manifest.working_directory.clone();
+    }
+    PathBuf::from("/Users/oms")
 }

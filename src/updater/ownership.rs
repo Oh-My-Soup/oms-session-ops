@@ -154,10 +154,7 @@ pub fn detect_install_ownership(context: &OwnershipProbeContext) -> InstallOwner
         if let Some(ref bun_bin) = context.bun_bin_dir {
             if path_matches_dir(context, bun_bin)
                 && !is_standalone_regular
-                && symlink_owned_by_modules(
-                    context.symlink_target.as_deref(),
-                    context.bun_node_modules_dir.as_deref(),
-                )
+                && symlink_owned_by_modules(context, context.bun_node_modules_dir.as_deref())
             {
                 return InstallOwnership::BunGlobal;
             }
@@ -165,10 +162,7 @@ pub fn detect_install_ownership(context: &OwnershipProbeContext) -> InstallOwner
         if let Some(ref npm_bin) = context.npm_bin_dir {
             if path_matches_dir(context, npm_bin)
                 && !is_standalone_regular
-                && symlink_owned_by_modules(
-                    context.symlink_target.as_deref(),
-                    context.npm_node_modules_dir.as_deref(),
-                )
+                && symlink_owned_by_modules(context, context.npm_node_modules_dir.as_deref())
             {
                 return InstallOwnership::NpmGlobal;
             }
@@ -239,46 +233,153 @@ fn path_matches_dir(context: &OwnershipProbeContext, dir: &Path) -> bool {
         }
     }
     if let Some(ref target) = context.symlink_target {
-        if is_path_within(target, dir) {
+        let resolved = resolve_symlink_target(&context.executable_path, target);
+        if is_path_within(&resolved, dir) {
             return true;
         }
     }
     false
 }
 
-fn symlink_owned_by_modules(symlink_target: Option<&Path>, modules_dir: Option<&Path>) -> bool {
-    match symlink_target {
+fn symlink_owned_by_modules(context: &OwnershipProbeContext, modules_dir: Option<&Path>) -> bool {
+    match context.symlink_target.as_deref() {
         None => true,
-        Some(target) => modules_dir.is_some_and(|dir| is_path_within(target, dir)),
+        Some(target) => {
+            let Some(dir) = modules_dir else {
+                return false;
+            };
+            let resolved = resolve_symlink_target(&context.executable_path, target);
+            is_path_within(&resolved, dir)
+                || context
+                    .canonical_executable_path
+                    .as_deref()
+                    .is_some_and(|canon| is_path_within(canon, dir))
+        }
     }
+}
+
+fn resolve_symlink_target(executable_path: &Path, target: &Path) -> PathBuf {
+    let parsed_target = normalize_path_with_root(target);
+    if !matches!(parsed_target.root, PathRoot::Relative) {
+        return target.to_path_buf();
+    }
+    if let Some(parent) = executable_path.parent() {
+        if !parent.as_os_str().is_empty() {
+            return parent.join(target);
+        }
+    }
+    target.to_path_buf()
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum PathRoot {
+    UnixAbsolute,
+    WindowsDrive(char),
+    WindowsUnc { server: String, share: String },
+    Relative,
+}
+
+#[derive(Debug, Clone)]
+struct NormalizedPath {
+    root: PathRoot,
+    components: Vec<String>,
 }
 
 fn is_path_within(candidate: &Path, root: &Path) -> bool {
-    let cand_norm = normalize_lexical_components(candidate);
-    let root_norm = normalize_lexical_components(root);
-    if root_norm.is_empty() || cand_norm.len() < root_norm.len() {
+    let cand_norm = normalize_path_with_root(candidate);
+    let root_norm = normalize_path_with_root(root);
+    if cand_norm.root != root_norm.root {
         return false;
     }
+    if root_norm.components.is_empty() || cand_norm.components.len() < root_norm.components.len() {
+        return false;
+    }
+    let case_insensitive = cfg!(windows)
+        || matches!(
+            root_norm.root,
+            PathRoot::WindowsDrive(_) | PathRoot::WindowsUnc { .. }
+        );
     root_norm
+        .components
         .iter()
-        .zip(cand_norm.iter())
-        .all(|(lhs, rhs)| lhs == rhs)
+        .zip(cand_norm.components.iter())
+        .all(|(lhs, rhs)| {
+            if case_insensitive {
+                lhs.eq_ignore_ascii_case(rhs)
+            } else {
+                lhs == rhs
+            }
+        })
 }
 
-fn normalize_lexical_components(path: &Path) -> Vec<String> {
-    let text = path.to_string_lossy().replace('\\', "/");
-    let mut parts = Vec::new();
-    for segment in text.split('/') {
+fn normalize_path_with_root(path: &Path) -> NormalizedPath {
+    let raw = path.to_string_lossy().replace('\\', "/");
+    let stripped = if let Some(unc_tail) = raw.strip_prefix("//?/UNC/") {
+        format!("//{unc_tail}")
+    } else if let Some(drive_tail) = raw.strip_prefix("//?/") {
+        drive_tail.to_owned()
+    } else {
+        raw
+    };
+
+    let (root, remainder) = if let Some(unc_rest) = stripped.strip_prefix("//") {
+        let mut iter = unc_rest.splitn(3, '/');
+        let server = iter.next().unwrap_or_default();
+        let share = iter.next().unwrap_or_default();
+        let tail = iter.next().unwrap_or_default();
+        if !server.is_empty() && !share.is_empty() {
+            (
+                PathRoot::WindowsUnc {
+                    server: server.to_ascii_lowercase(),
+                    share: share.to_ascii_lowercase(),
+                },
+                tail,
+            )
+        } else {
+            (PathRoot::UnixAbsolute, unc_rest)
+        }
+    } else if let Some((drive, tail)) = split_windows_drive_root(&stripped) {
+        (PathRoot::WindowsDrive(drive), tail)
+    } else if let Some(after_slash) = stripped.strip_prefix('/') {
+        (PathRoot::UnixAbsolute, after_slash)
+    } else {
+        (PathRoot::Relative, stripped.as_str())
+    };
+
+    let is_relative = matches!(root, PathRoot::Relative);
+    let mut components: Vec<String> = Vec::new();
+    for segment in remainder.split('/') {
         if segment.is_empty() || segment == "." {
             continue;
         }
         if segment == ".." {
-            parts.pop();
+            if is_relative
+                && (components.is_empty() || components.last().map(String::as_str) == Some(".."))
+            {
+                components.push("..".to_owned());
+            } else {
+                components.pop();
+            }
             continue;
         }
-        parts.push(segment.to_owned());
+        components.push(segment.to_owned());
     }
-    parts
+
+    NormalizedPath { root, components }
+}
+
+fn split_windows_drive_root(text: &str) -> Option<(char, &str)> {
+    let bytes = text.as_bytes();
+    if bytes.len() >= 2
+        && bytes.first().is_some_and(u8::is_ascii_alphabetic)
+        && bytes.get(1) == Some(&b':')
+        && (bytes.len() == 2 || bytes.get(2) == Some(&b'/'))
+    {
+        let drive = char::from(*bytes.first()?).to_ascii_uppercase();
+        let rest = text.get(2..).unwrap_or_default();
+        return Some((drive, rest));
+    }
+    None
 }
 
 fn has_windows_script_extension(path: &Path) -> bool {

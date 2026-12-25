@@ -1,0 +1,517 @@
+//! Stateless PII, URL, credential, header, and safe-metadata pattern classifiers for
+//! [`crate::anonymizer`].
+
+use std::net::{Ipv4Addr, Ipv6Addr};
+
+/// Generic path segments kept verbatim because they carry no project-identifying information.
+const GENERIC_PATH_SEGMENTS: &[&str] = &[
+    "src", "lib", "bin", "test", "tests", "spec", "docs", "doc", "crates", "packages", "scripts",
+    "assets", "config", "include", "examples", "target", "build", "dist", "out", "tmp", "temp",
+    "home", "Users", "usr", "local", "var", "etc", "opt", "AppData", "Local", "Roaming", ".git",
+    ".github", ".oms", ".claude", ".codex", ".cargo", "Cargo", "README", "LICENSE", "AGENTS",
+    "CLAUDE", "index", "main", "lib", "package", "tsconfig",
+];
+
+/// Known file extensions preserved on anonymized filenames.
+const KNOWN_EXTENSIONS: &[&str] = &[
+    "rs", "ts", "tsx", "js", "jsx", "json", "jsonl", "toml", "yaml", "yml", "md", "txt", "html",
+    "css", "sh", "bash", "zsh", "py", "go", "c", "h", "cpp", "hpp", "java", "sql", "xml", "csv",
+    "lock", "log", "diff", "patch", "env", "cfg", "conf", "ini", "plist", "service",
+];
+
+/// High-confidence credential prefixes requiring only a short payload suffix.
+const UNAMBIGUOUS_SECRET_PREFIXES: &[&str] = &[
+    "ghp_",
+    "gho_",
+    "ghu_",
+    "ghs_",
+    "ghr_",
+    "github_pat_",
+    "sk-ant-",
+    "sk-proj-",
+    "xoxb-",
+    "xoxp-",
+    "xoxa-",
+    "glpat-",
+    "npm_",
+    "eyJhbGciOi",
+];
+
+/// Shorter credential prefixes requiring at least 12 total bytes to avoid benign false positives.
+const GENERAL_SECRET_PREFIXES: &[&str] = &["sk-", "AIza", "AKIA", "ASIA"];
+
+/// Sensitive HTTP header names (lowercase without trailing `:`).
+const SENSITIVE_HEADER_NAMES: &[&str] = &[
+    "authorization",
+    "proxy-authorization",
+    "x-api-key",
+    "cookie",
+    "set-cookie",
+];
+
+/// Detected HTTP header / authentication scheme token while scanning a text line.
+pub(crate) enum HeaderWordMatch<'a> {
+    /// Header name ended with `:` and value begins on the next whitespace token.
+    StandaloneHeader {
+        is_cookie: bool,
+        opening_quote: Option<char>,
+    },
+    /// Header name and inline value appeared in a single token without space after `:`.
+    InlineHeader {
+        prefix: &'a str,
+        value: &'a str,
+        is_cookie: bool,
+        opening_quote: Option<char>,
+    },
+    /// Standalone or leading-quoted `Bearer` / `Basic` auth scheme keyword.
+    AuthScheme { opening_quote: Option<char> },
+}
+
+pub(crate) fn extract_drive_prefix(raw: &str) -> (&str, &str) {
+    let bytes = raw.as_bytes();
+    if bytes.len() >= 2
+        && bytes.first().is_some_and(u8::is_ascii_alphabetic)
+        && bytes.get(1) == Some(&b':')
+    {
+        if let Some((prefix, rest)) = raw.split_at_checked(2) {
+            return (prefix, rest);
+        }
+    }
+    ("", raw)
+}
+
+pub(crate) fn is_generic_segment(segment: &str) -> bool {
+    GENERIC_PATH_SEGMENTS.contains(&segment)
+}
+
+pub(crate) fn split_known_extension(segment: &str) -> Option<(&str, &str)> {
+    let dot_pos = segment.rfind('.')?;
+    if dot_pos == 0 {
+        return None;
+    }
+    let (stem, dot_ext) = segment.split_at_checked(dot_pos)?;
+    let ext = dot_ext.strip_prefix('.')?;
+    let lower_ext = ext.to_ascii_lowercase();
+    if KNOWN_EXTENSIONS.contains(&lower_ext.as_str()) {
+        Some((stem, ext))
+    } else {
+        None
+    }
+}
+
+pub(crate) fn peel_punctuation(word: &str) -> (&str, &str, &str) {
+    let keep_bracketed_ipv6 = word.starts_with('[') && word.contains("]:");
+    let lead_bytes: usize = if keep_bracketed_ipv6 {
+        0
+    } else {
+        word.chars()
+            .take_while(|ch| matches!(ch, '(' | '[' | '{' | '"' | '\'' | '`' | '<'))
+            .map(char::len_utf8)
+            .sum()
+    };
+    let Some((lead, after_lead)) = word.split_at_checked(lead_bytes) else {
+        return ("", word, "");
+    };
+
+    // Strip standard trailing punctuation first; then peel trailing `:` unless preserving an
+    // IPv6 address that ends in `::` (e.g. `2001:db8::`).
+    let mut core_end = after_lead.len();
+    while let Some((slice, _)) = after_lead.split_at_checked(core_end) {
+        let Some(last_ch) = slice.chars().next_back() else {
+            break;
+        };
+        if matches!(
+            last_ch,
+            ')' | ']' | '}' | '"' | '\'' | '`' | '>' | ',' | ';' | '.' | '!' | '?'
+        ) {
+            core_end = core_end.saturating_sub(last_ch.len_utf8());
+            continue;
+        }
+        if last_ch == ':' && !(slice.ends_with("::") && slice.parse::<Ipv6Addr>().is_ok()) {
+            core_end = core_end.saturating_sub(1);
+            continue;
+        }
+        break;
+    }
+
+    let Some((core, trail)) = after_lead.split_at_checked(core_end) else {
+        return (lead, after_lead, "");
+    };
+    (lead, core, trail)
+}
+
+pub(crate) fn peel_outer_quotes(val: &str) -> (&str, &str, &str) {
+    for quote in ["\"", "'", "`"] {
+        if let Some(after_open) = val.strip_prefix(quote) {
+            if let Some(inner) = after_open.strip_suffix(quote) {
+                return (quote, inner, quote);
+            }
+        }
+    }
+    ("", val, "")
+}
+
+pub(crate) fn detect_header_word(word: &str) -> Option<HeaderWordMatch<'_>> {
+    let lead_bytes: usize = word
+        .chars()
+        .take_while(|ch| matches!(ch, '"' | '\'' | '`' | '(' | '[' | '{'))
+        .map(char::len_utf8)
+        .sum();
+    let (lead, after_lead) = word.split_at_checked(lead_bytes)?;
+    let opening_quote = lead.chars().rev().find(|ch| matches!(ch, '"' | '\''));
+
+    // Check standalone or leading-quoted `Bearer` / `Basic`.
+    let trimmed_auth = after_lead.trim_end_matches(['"', '\'', '`', ':', ',', ';', ')', ']', '}']);
+    if trimmed_auth.eq_ignore_ascii_case("bearer") || trimmed_auth.eq_ignore_ascii_case("basic") {
+        let closed_here = opening_quote.is_some_and(|quote| after_lead.contains(quote));
+        return Some(HeaderWordMatch::AuthScheme {
+            opening_quote: if closed_here { None } else { opening_quote },
+        });
+    }
+
+    // Check JSON-style quoted header key ending with `":` or `':`, e.g. `"Authorization":` or
+    // `"Cookie":`, where the quote around the key is already closed.
+    if let Some(quote) = opening_quote {
+        let close_colon = if quote == '"' { "\":" } else { "':" };
+        if let Some(key_name) = after_lead.strip_suffix(close_colon) {
+            let lower = key_name.to_ascii_lowercase();
+            if SENSITIVE_HEADER_NAMES.contains(&lower.as_str()) {
+                return Some(HeaderWordMatch::StandaloneHeader {
+                    is_cookie: matches!(lower.as_str(), "cookie" | "set-cookie"),
+                    opening_quote: None,
+                });
+            }
+        }
+    }
+
+    // Check standard header token (`Authorization:`, `"Cookie:`, `X-Api-Key:secret`, etc.).
+    let colon_pos = after_lead.find(':')?;
+    let (header_name, colon_and_rest) = after_lead.split_at_checked(colon_pos)?;
+    let lower_header = header_name.to_ascii_lowercase();
+    if !SENSITIVE_HEADER_NAMES.contains(&lower_header.as_str()) {
+        return None;
+    }
+    let is_cookie = matches!(lower_header.as_str(), "cookie" | "set-cookie");
+    let rest_after_colon = colon_and_rest.strip_prefix(':')?;
+    if rest_after_colon.is_empty() {
+        return Some(HeaderWordMatch::StandaloneHeader {
+            is_cookie,
+            opening_quote,
+        });
+    }
+
+    let prefix_len = lead_bytes.saturating_add(colon_pos).saturating_add(1);
+    let (prefix, value) = word.split_at_checked(prefix_len)?;
+    Some(HeaderWordMatch::InlineHeader {
+        prefix,
+        value,
+        is_cookie,
+        opening_quote,
+    })
+}
+
+pub(crate) fn is_auth_scheme_word(word: &str) -> bool {
+    let inner = word
+        .trim_start_matches(['"', '\'', '`', '(', '['])
+        .trim_end_matches(['"', '\'', '`', ':', ',', ';', ')', ']']);
+    inner.eq_ignore_ascii_case("bearer") || inner.eq_ignore_ascii_case("basic")
+}
+
+pub(crate) fn word_closes_quote(word: &str, quote: char) -> bool {
+    let trimmed = word.trim_end_matches([',', ';', ')', ']', '}', '.', '!', '?']);
+    trimmed.ends_with(quote)
+}
+
+pub(crate) fn word_ends_with_semicolon(word: &str) -> bool {
+    let trimmed = word.trim_end_matches(['"', '\'', '`', ')', ']', '}']);
+    trimmed.ends_with(';')
+}
+
+pub(crate) fn is_secret_token(core: &str) -> bool {
+    if UNAMBIGUOUS_SECRET_PREFIXES
+        .iter()
+        .any(|prefix| core.starts_with(prefix) && core.len() >= prefix.len().saturating_add(3))
+    {
+        return true;
+    }
+    core.len() >= 12
+        && GENERAL_SECRET_PREFIXES
+            .iter()
+            .any(|prefix| core.starts_with(prefix))
+}
+
+pub(crate) fn is_assignment_key(key: &str) -> bool {
+    if key.is_empty() || key.len() > 128 {
+        return false;
+    }
+    let body = key
+        .strip_prefix("--")
+        .or_else(|| key.strip_prefix('-'))
+        .unwrap_or(key);
+    let Some(first) = body.as_bytes().first() else {
+        return false;
+    };
+    if !(first.is_ascii_alphabetic() || *first == b'_') {
+        return false;
+    }
+    body.bytes()
+        .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'_' | b'-' | b'.'))
+}
+
+pub(crate) fn is_secret_assignment_key(key: &str) -> bool {
+    let lower = key.trim_start_matches('-').to_ascii_lowercase();
+    lower.contains("token")
+        || lower.contains("secret")
+        || lower.contains("password")
+        || lower.contains("passwd")
+        || lower.contains("api_key")
+        || lower.contains("apikey")
+        || lower.contains("api-key")
+        || lower.contains("credential")
+        || lower.contains("signature")
+        || lower.contains("x-amz-signature")
+        || lower.contains("x-amz-credential")
+        || lower.contains("x-amz-security-token")
+        || lower.contains("private_key")
+        || lower.contains("private-key")
+        || lower.contains("access_key")
+        || lower.contains("access-key")
+        || lower.contains("cookie")
+        || lower.contains("authorization")
+        || lower.contains("bearer")
+        || matches!(lower.as_str(), "auth" | "sig" | "key" | "jwt")
+}
+
+pub(crate) fn looks_like_url(core: &str) -> bool {
+    let Some(pos) = core.find("://") else {
+        return false;
+    };
+    let Some((scheme, rest)) = core.split_at_checked(pos) else {
+        return false;
+    };
+    !scheme.is_empty()
+        && scheme
+            .as_bytes()
+            .first()
+            .is_some_and(u8::is_ascii_alphabetic)
+        && scheme
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'+' | b'-' | b'.'))
+        && rest.len() > 3
+}
+
+pub(crate) fn url_authority_has_userinfo(url_str: &str) -> bool {
+    let Some(pos) = url_str.find("://") else {
+        return false;
+    };
+    let Some((_, after_scheme)) = url_str.split_at_checked(pos.saturating_add(3)) else {
+        return false;
+    };
+    let authority_end = after_scheme
+        .find(['/', '?', '#'])
+        .unwrap_or(after_scheme.len());
+    after_scheme
+        .split_at_checked(authority_end)
+        .is_some_and(|(authority, _)| authority.contains('@'))
+}
+
+pub(crate) fn looks_like_email(core: &str) -> bool {
+    let Some((local, domain)) = core.split_once('@') else {
+        return false;
+    };
+    if local.is_empty() || domain.is_empty() || domain.contains('@') || !domain.contains('.') {
+        return false;
+    }
+    if local.contains('/') || local.contains('\\') || domain.contains('/') || domain.contains('\\')
+    {
+        return false;
+    }
+    let valid_local = local
+        .bytes()
+        .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'.' | b'_' | b'-' | b'+'));
+    let valid_domain = domain.split('.').all(|label| {
+        !label.is_empty()
+            && label
+                .bytes()
+                .all(|byte| byte.is_ascii_alphanumeric() || byte == b'-')
+    });
+    valid_local && valid_domain
+}
+
+pub(crate) fn split_user_at_host(core: &str) -> Option<(&str, &str)> {
+    let (user, host_with_path) = core.split_once('@')?;
+    if user.is_empty()
+        || !user
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'_' | b'-' | b'.'))
+    {
+        return None;
+    }
+    let host = host_with_path.split(':').next()?;
+    if host.is_empty() || host.contains('/') || host.contains('\\') {
+        return None;
+    }
+    if host
+        .bytes()
+        .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'.'))
+    {
+        Some((user, host))
+    } else {
+        None
+    }
+}
+
+pub(crate) fn split_ip_token(core: &str) -> Option<(&str, &str, &str)> {
+    // Handle bracketed IPv6 `[2001:db8::1]:8080`.
+    if let Some(after_open) = core.strip_prefix('[') {
+        if let Some((inner, _)) = after_open.split_once(']') {
+            if inner.parse::<Ipv6Addr>().is_ok() {
+                let close_offset = 1_usize.checked_add(inner.len())?;
+                let (_, suffix) = core.split_at_checked(close_offset)?;
+                return Some(("[", inner, suffix));
+            }
+        }
+    }
+    // Check CIDR suffix (`10.0.0.1/24` or `2001:db8::/32`).
+    if let Some((addr, cidr)) = core.split_once('/') {
+        if cidr.bytes().all(|byte| byte.is_ascii_digit())
+            && !cidr.is_empty()
+            && (addr.parse::<Ipv4Addr>().is_ok() || addr.parse::<Ipv6Addr>().is_ok())
+        {
+            let suffix_pos = addr.len();
+            let (_, suffix) = core.split_at_checked(suffix_pos)?;
+            return Some(("", addr, suffix));
+        }
+    }
+    // Check IPv4 with optional `:port`.
+    if let Some((addr, port)) = core.split_once(':') {
+        if port.bytes().all(|byte| byte.is_ascii_digit())
+            && !port.is_empty()
+            && addr.parse::<Ipv4Addr>().is_ok()
+        {
+            let suffix_pos = addr.len();
+            let (_, suffix) = core.split_at_checked(suffix_pos)?;
+            return Some(("", addr, suffix));
+        }
+    }
+    if core.parse::<Ipv4Addr>().is_ok() || core.parse::<Ipv6Addr>().is_ok() {
+        return Some(("", core, ""));
+    }
+    None
+}
+
+pub(crate) fn looks_like_filesystem_path(core: &str) -> bool {
+    if core.len() < 2 {
+        return false;
+    }
+    if core.starts_with("~/") || core.starts_with("~\\") {
+        return true;
+    }
+    if core.starts_with('/') && core.len() > 1 {
+        return true;
+    }
+    let bytes = core.as_bytes();
+    bytes.len() >= 3
+        && bytes.first().is_some_and(u8::is_ascii_alphabetic)
+        && bytes.get(1) == Some(&b':')
+        && matches!(bytes.get(2), Some(b'\\' | b'/'))
+}
+
+pub(crate) fn split_hostname_with_port(core: &str, min_labels: usize) -> Option<(&str, &str)> {
+    let (host, suffix) = match core.split_once(':') {
+        Some((candidate, port))
+            if !port.is_empty() && port.bytes().all(|byte| byte.is_ascii_digit()) =>
+        {
+            let (_, port_suffix) = core.split_at_checked(candidate.len())?;
+            (candidate, port_suffix)
+        }
+        Some(_) => return None,
+        None => (core, ""),
+    };
+    if is_domain_hostname(host, min_labels) {
+        Some((host, suffix))
+    } else {
+        None
+    }
+}
+
+pub(crate) fn looks_like_domain_or_host(core: &str) -> bool {
+    if split_hostname_with_port(core, 2).is_some() {
+        return true;
+    }
+    // Also catch 3+ label FQDNs with arbitrary alphabetic TLDs (e.g. `db.prod.mybank` or
+    // `api.acme.co.uk`) while excluding numeric semvers (`1.2.3`) and versioned model IDs.
+    let host = match core.split_once(':') {
+        Some((candidate, port))
+            if !port.is_empty() && port.bytes().all(|byte| byte.is_ascii_digit()) =>
+        {
+            candidate
+        }
+        Some(_) => return false,
+        None => core,
+    };
+    let labels: Vec<&str> = host.split('.').collect();
+    if labels.len() < 3 {
+        return false;
+    }
+    let Some(tld) = labels.last() else {
+        return false;
+    };
+    let tld_ok =
+        (2..=12).contains(&tld.len()) && tld.bytes().all(|byte| byte.is_ascii_alphabetic());
+    let labels_ok = labels.iter().all(|label| {
+        !label.is_empty()
+            && label.len() <= 63
+            && !label.starts_with('-')
+            && !label.ends_with('-')
+            && !label.bytes().all(|byte| byte.is_ascii_digit())
+            && label
+                .bytes()
+                .all(|byte| byte.is_ascii_alphanumeric() || byte == b'-')
+    });
+    tld_ok && labels_ok
+}
+
+fn is_domain_hostname(host: &str, min_labels: usize) -> bool {
+    let labels: Vec<&str> = host.split('.').collect();
+    if labels.len() < min_labels {
+        return false;
+    }
+    let Some(tld) = labels.last() else {
+        return false;
+    };
+    let lower_tld = tld.to_ascii_lowercase();
+    let known_host_tld = matches!(
+        lower_tld.as_str(),
+        "internal"
+            | "local"
+            | "lan"
+            | "corp"
+            | "home"
+            | "arpa"
+            | "com"
+            | "net"
+            | "org"
+            | "io"
+            | "dev"
+            | "cloud"
+            | "ai"
+            | "app"
+            | "co"
+            | "gov"
+            | "edu"
+            | "invalid"
+    );
+    if !known_host_tld {
+        return false;
+    }
+    labels.iter().all(|label| {
+        !label.is_empty()
+            && label.len() <= 63
+            && !label.starts_with('-')
+            && !label.ends_with('-')
+            && label
+                .bytes()
+                .all(|byte| byte.is_ascii_alphanumeric() || byte == b'-')
+    })
+}

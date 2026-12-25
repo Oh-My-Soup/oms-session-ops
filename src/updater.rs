@@ -182,11 +182,14 @@ struct RawGitHubAsset {
     browser_download_url: String,
 }
 
-/// Parse a GitHub Releases API JSON payload and validate the matching platform binary asset.
+/// Parse a GitHub Releases API JSON payload (single release object from `/releases/latest` or
+/// release array from `/releases`) and validate the matching platform binary asset.
 pub fn parse_and_select_release_asset(
     manifest_json: &[u8],
     config: &ReleaseCheckConfig,
 ) -> Result<ReleaseEvaluation, SessionOpsError> {
+    const MAX_RELEASE_LIST_ITEMS: usize = 100;
+
     config.validate()?;
     if manifest_json.len() > config.max_manifest_bytes {
         return Err(SessionOpsError::LimitExceeded {
@@ -195,10 +198,63 @@ pub fn parse_and_select_release_asset(
             max: u64::try_from(config.max_manifest_bytes).unwrap_or(u64::MAX),
         });
     }
+
+    let first_non_ws = manifest_json
+        .iter()
+        .copied()
+        .find(|byte| !byte.is_ascii_whitespace());
+    if first_non_ws == Some(b'[') {
+        let releases: Vec<RawGitHubRelease> =
+            serde_json::from_slice(manifest_json).map_err(|err| {
+                SessionOpsError::Parse(format!("invalid GitHub releases list JSON: {err}"))
+            })?;
+        if releases.len() > MAX_RELEASE_LIST_ITEMS {
+            return Err(SessionOpsError::LimitExceeded {
+                resource: "updater_release_list",
+                observed: u64::try_from(releases.len()).unwrap_or(u64::MAX),
+                max: u64::try_from(MAX_RELEASE_LIST_ITEMS).unwrap_or(u64::MAX),
+            });
+        }
+        let mut best: Option<(Version, RawGitHubRelease)> = None;
+        for release in releases {
+            if release.draft {
+                continue;
+            }
+            if release.prerelease && config.channel != UpdateChannel::Canary {
+                continue;
+            }
+            let version_str = release
+                .tag_name
+                .strip_prefix('v')
+                .unwrap_or(release.tag_name.as_str());
+            let Ok(parsed_version) = Version::parse(version_str) else {
+                continue;
+            };
+            let is_newer = best
+                .as_ref()
+                .is_none_or(|(best_ver, _)| parsed_version > *best_ver);
+            if is_newer {
+                best = Some((parsed_version, release));
+            }
+        }
+        let Some((_, selected)) = best else {
+            return Err(SessionOpsError::NotFound(
+                "no eligible published GitHub release found for the configured channel".to_owned(),
+            ));
+        };
+        return evaluate_single_release(selected, config);
+    }
+
     let release: RawGitHubRelease = serde_json::from_slice(manifest_json).map_err(|err| {
         SessionOpsError::Parse(format!("invalid GitHub release manifest JSON: {err}"))
     })?;
+    evaluate_single_release(release, config)
+}
 
+fn evaluate_single_release(
+    release: RawGitHubRelease,
+    config: &ReleaseCheckConfig,
+) -> Result<ReleaseEvaluation, SessionOpsError> {
     if release.draft {
         return Err(SessionOpsError::SecurityPolicy(format!(
             "GitHub release `{}` is a draft and cannot be installed",
@@ -341,9 +397,14 @@ pub fn apply_verified_binary_update(
 ) -> Result<UpdateApplyReport, SessionOpsError> {
     let verified_digest = verify_downloaded_binary(binary_bytes, expected_size, expected_digest)?;
 
-    let parent = target_path.parent().ok_or_else(|| {
+    let raw_parent = target_path.parent().ok_or_else(|| {
         SessionOpsError::InvalidInput("target executable path has no parent directory".to_owned())
     })?;
+    let parent = if raw_parent.as_os_str().is_empty() {
+        Path::new(".")
+    } else {
+        raw_parent
+    };
     let file_name = target_path.file_name().ok_or_else(|| {
         SessionOpsError::InvalidInput("target executable path has no file name".to_owned())
     })?;
@@ -406,10 +467,16 @@ impl<T: ReleaseTransport> SelfUpdater<T> {
     /// Fetch and evaluate the latest GitHub release manifest under [`ReleaseCheckConfig::redirect_policy`].
     pub async fn check_for_update(&self) -> Result<ReleaseEvaluation, SessionOpsError> {
         self.config.validate()?;
-        let url_str = format!(
-            "https://api.github.com/repos/{}/releases/latest",
-            self.config.repo
-        );
+        let url_str = match self.config.channel {
+            UpdateChannel::Stable => format!(
+                "https://api.github.com/repos/{}/releases/latest",
+                self.config.repo
+            ),
+            UpdateChannel::Canary => format!(
+                "https://api.github.com/repos/{}/releases?per_page=20",
+                self.config.repo
+            ),
+        };
         let url = Url::parse(&url_str).map_err(|err| {
             SessionOpsError::InvalidInput(format!("invalid release API URL: {err}"))
         })?;

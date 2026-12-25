@@ -1,7 +1,5 @@
 //! Antigravity CLI (`@agy`) `transcript_full.jsonl` / `transcript.jsonl` session parser.
 
-use std::collections::BTreeMap;
-
 use serde_json::{Map, Value};
 
 use crate::{
@@ -449,16 +447,18 @@ fn order_agy_steps(records: &[IndexedRecord]) -> Vec<&IndexedRecord> {
             .and_then(Value::as_i64)
             .is_some()
     });
-    if !all_indexed {
-        return records.iter().collect();
+    let mut ordered: Vec<&IndexedRecord> = records.iter().collect();
+    if all_indexed {
+        // Stable sort preserves all records with duplicate `step_index` in original input order.
+        ordered.sort_by_key(|record| {
+            record
+                .value
+                .get("step_index")
+                .and_then(Value::as_i64)
+                .unwrap_or(i64::MAX)
+        });
     }
-    let mut by_index: BTreeMap<i64, &IndexedRecord> = BTreeMap::new();
-    for record in records {
-        if let Some(step_index) = record.value.get("step_index").and_then(Value::as_i64) {
-            by_index.insert(step_index, record);
-        }
-    }
-    by_index.into_values().collect()
+    ordered
 }
 
 fn extract_user_request_text(content: &str) -> String {
@@ -477,11 +477,14 @@ fn extract_user_request_text(content: &str) -> String {
         let Some((body, after_body)) = after_open.split_at_checked(close_pos) else {
             break;
         };
-        let trimmed = body
-            .strip_prefix('\n')
-            .unwrap_or(body)
-            .strip_suffix('\n')
+        let without_prefix = body
+            .strip_prefix("\r\n")
+            .or_else(|| body.strip_prefix('\n'))
             .unwrap_or(body);
+        let trimmed = without_prefix
+            .strip_suffix("\r\n")
+            .or_else(|| without_prefix.strip_suffix('\n'))
+            .unwrap_or(without_prefix);
         found.push(trimmed);
         let next_offset = CLOSE.len();
         cursor = after_body

@@ -5,7 +5,17 @@ use std::collections::HashMap;
 use hmac::{Hmac, Mac};
 use sha2::Sha256;
 
-use crate::types::SecretSalt;
+use crate::{
+    anonymizer::patterns::{
+        HeaderWordMatch, detect_header_word, extract_drive_prefix, is_assignment_key,
+        is_auth_scheme_word, is_generic_segment, is_secret_assignment_key, is_secret_token,
+        looks_like_email, looks_like_filesystem_path, looks_like_url, peel_outer_quotes,
+        peel_punctuation, split_hostname_with_port, split_ip_token, split_known_extension,
+        split_user_at_host, url_authority_has_userinfo, word_closes_quote,
+        word_ends_with_semicolon,
+    },
+    types::SecretSalt,
+};
 
 type HmacSha256 = Hmac<Sha256>;
 
@@ -86,23 +96,7 @@ pub struct AnonymizeStats {
     pub opaque_fields_scrubbed: usize,
 }
 
-/// Generic path segments kept verbatim because they carry no project-identifying information.
-const GENERIC_PATH_SEGMENTS: &[&str] = &[
-    "src", "lib", "bin", "test", "tests", "spec", "docs", "doc", "crates", "packages", "scripts",
-    "assets", "config", "include", "examples", "target", "build", "dist", "out", "tmp", "temp",
-    "home", "Users", "usr", "local", "var", "etc", "opt", "AppData", "Local", "Roaming", ".git",
-    ".github", ".oms", ".claude", ".codex", ".cargo", "Cargo", "README", "LICENSE", "AGENTS",
-    "CLAUDE", "index", "main", "lib", "package", "tsconfig",
-];
-
-/// Known file extensions preserved on anonymized filenames.
-const KNOWN_EXTENSIONS: &[&str] = &[
-    "rs", "ts", "tsx", "js", "jsx", "json", "jsonl", "toml", "yaml", "yml", "md", "txt", "html",
-    "css", "sh", "bash", "zsh", "py", "go", "c", "h", "cpp", "hpp", "java", "sql", "xml", "csv",
-    "lock", "log", "diff", "patch", "env", "cfg", "conf", "ini", "plist", "service",
-];
-
-/// Allowlisted safe shell program names preserved by [`anonymize_shell_command`].
+/// Allowlisted safe shell program names preserved by [`PseudonymTable::scrub_shell_command`].
 const ALLOWLISTED_SHELL_PROGRAMS: &[&str] = &[
     "git", "gh", "jj", "cargo", "rustc", "rustup", "npm", "npx", "pnpm", "yarn", "bun", "node",
     "python", "python3", "pytest", "uv", "go", "make", "cmake", "ls", "cat", "head", "tail",
@@ -180,27 +174,16 @@ const ALLOWLISTED_LONG_FLAGS: &[&str] = &[
     "--workspace",
 ];
 
-/// Known credential token prefixes scrubbed anywhere inside free text.
-const SECRET_TOKEN_PREFIXES: &[&str] = &[
-    "ghp_",
-    "gho_",
-    "ghu_",
-    "ghs_",
-    "ghr_",
-    "github_pat_",
-    "sk-ant-",
-    "sk-proj-",
-    "sk-",
-    "AIza",
-    "AKIA",
-    "ASIA",
-    "xoxb-",
-    "xoxp-",
-    "xoxa-",
-    "glpat-",
-    "npm_",
-    "eyJhbGciOi",
-];
+enum LineScrubMode {
+    Normal,
+    ExpectAuthValue {
+        closing_quote: Option<char>,
+    },
+    ExpectCookieValue {
+        closing_quote: Option<char>,
+        must_consume_next: bool,
+    },
+}
 
 /// Keyed HMAC pseudonym table that never retains plaintext originals as map keys.
 pub(crate) struct PseudonymTable {
@@ -276,6 +259,29 @@ impl PseudonymTable {
         out
     }
 
+    /// Deterministically anonymize a URL string, preserving only its scheme if present.
+    pub(crate) fn scrub_url(&mut self, raw_url: &str) -> String {
+        let trimmed = raw_url.trim();
+        if trimmed.is_empty() {
+            return raw_url.to_owned();
+        }
+        if looks_like_url(trimmed) {
+            if let Some(scheme_pos) = trimmed.find("://") {
+                if let Some((scheme, _)) = trimmed.split_at_checked(scheme_pos) {
+                    if url_authority_has_userinfo(trimmed) {
+                        self.stats.credentials_scrubbed =
+                            self.stats.credentials_scrubbed.saturating_add(1);
+                    }
+                    self.stats.urls_scrubbed = self.stats.urls_scrubbed.saturating_add(1);
+                    let token = self.pseudonym(PseudonymCategory::Url, trimmed);
+                    return format!("{scheme}://{token}");
+                }
+            }
+        }
+        self.stats.urls_scrubbed = self.stats.urls_scrubbed.saturating_add(1);
+        self.pseudonym(PseudonymCategory::Url, trimmed)
+    }
+
     /// Rewrite a filesystem path (Unix or Windows) into a deterministic anonymized path.
     pub(crate) fn scrub_path(&mut self, raw_path: &str) -> String {
         if raw_path.trim().is_empty() {
@@ -283,7 +289,6 @@ impl PseudonymTable {
         }
         self.stats.paths_scrubbed = self.stats.paths_scrubbed.saturating_add(1);
 
-        // Preserve Windows drive prefix (`C:`) or Unix leading `/`.
         let (drive_prefix, rest) = extract_drive_prefix(raw_path);
         let separator = if raw_path.contains('\\') && !raw_path.contains('/') {
             '\\'
@@ -486,7 +491,7 @@ impl PseudonymTable {
         known_repos: &[String],
     ) -> String {
         let mut out = String::with_capacity(line.len());
-        let mut expect_auth_value = false;
+        let mut mode = LineScrubMode::Normal;
         let mut cursor = line;
 
         while !cursor.is_empty() {
@@ -512,34 +517,147 @@ impl PseudonymTable {
             };
             cursor = rest;
 
-            let lower_word = word.to_ascii_lowercase();
-            if expect_auth_value {
-                if matches!(lower_word.as_str(), "bearer" | "basic") {
-                    out.push_str(word);
+            match mode {
+                LineScrubMode::ExpectAuthValue { closing_quote } => {
+                    let active_quote = closing_quote.or_else(|| leading_open_quote(word));
+                    if is_auth_scheme_word(word) {
+                        out.push_str(word);
+                        let closed =
+                            active_quote.is_some_and(|quote| word_closes_quote(word, quote));
+                        mode = if closed {
+                            LineScrubMode::Normal
+                        } else {
+                            LineScrubMode::ExpectAuthValue {
+                                closing_quote: active_quote,
+                            }
+                        };
+                        continue;
+                    }
+                    self.emit_secret_word(word, &mut out);
+                    let closed = active_quote.is_none_or(|quote| word_closes_quote(word, quote));
+                    mode = if closed {
+                        LineScrubMode::Normal
+                    } else {
+                        LineScrubMode::ExpectAuthValue {
+                            closing_quote: active_quote,
+                        }
+                    };
                     continue;
                 }
-                expect_auth_value = false;
-                self.stats.credentials_scrubbed = self.stats.credentials_scrubbed.saturating_add(1);
-                let (lead, core, trail) = peel_punctuation(word);
-                let token = self.pseudonym(PseudonymCategory::Secret, core);
-                out.push_str(lead);
-                out.push_str(&token);
-                out.push_str(trail);
-                continue;
+                LineScrubMode::ExpectCookieValue {
+                    closing_quote,
+                    must_consume_next,
+                } => {
+                    let active_quote = closing_quote.or_else(|| {
+                        if must_consume_next {
+                            leading_open_quote(word)
+                        } else {
+                            None
+                        }
+                    });
+                    let should_consume =
+                        active_quote.is_some() || must_consume_next || word.contains('=');
+                    if should_consume {
+                        self.emit_secret_word(word, &mut out);
+                        if let Some(quote) = active_quote {
+                            mode = if word_closes_quote(word, quote) {
+                                LineScrubMode::Normal
+                            } else {
+                                LineScrubMode::ExpectCookieValue {
+                                    closing_quote: Some(quote),
+                                    must_consume_next: true,
+                                }
+                            };
+                        } else {
+                            mode = LineScrubMode::ExpectCookieValue {
+                                closing_quote: None,
+                                must_consume_next: word_ends_with_semicolon(word),
+                            };
+                        }
+                        continue;
+                    }
+                    mode = LineScrubMode::Normal;
+                }
+                LineScrubMode::Normal => {}
             }
 
-            if matches!(lower_word.as_str(), "bearer" | "basic") {
-                expect_auth_value = true;
-                out.push_str(word);
-                continue;
-            }
-            if matches!(
-                lower_word.as_str(),
-                "authorization:" | "x-api-key:" | "cookie:" | "set-cookie:"
-            ) {
-                expect_auth_value = true;
-                out.push_str(word);
-                continue;
+            if let Some(header_match) = detect_header_word(word) {
+                match header_match {
+                    HeaderWordMatch::StandaloneHeader {
+                        is_cookie,
+                        opening_quote,
+                    } => {
+                        out.push_str(word);
+                        mode = if is_cookie {
+                            LineScrubMode::ExpectCookieValue {
+                                closing_quote: opening_quote,
+                                must_consume_next: true,
+                            }
+                        } else {
+                            LineScrubMode::ExpectAuthValue {
+                                closing_quote: opening_quote,
+                            }
+                        };
+                        continue;
+                    }
+                    HeaderWordMatch::InlineHeader {
+                        prefix,
+                        value,
+                        is_cookie,
+                        opening_quote,
+                    } => {
+                        out.push_str(prefix);
+                        if !is_cookie && is_auth_scheme_word(value) {
+                            out.push_str(value);
+                            let closed =
+                                opening_quote.is_some_and(|quote| word_closes_quote(value, quote));
+                            mode = if closed {
+                                LineScrubMode::Normal
+                            } else {
+                                LineScrubMode::ExpectAuthValue {
+                                    closing_quote: opening_quote,
+                                }
+                            };
+                        } else {
+                            self.emit_secret_word(value, &mut out);
+                            let closed =
+                                opening_quote.is_some_and(|quote| word_closes_quote(value, quote));
+                            if is_cookie {
+                                if let Some(quote) = opening_quote {
+                                    mode = if closed {
+                                        LineScrubMode::Normal
+                                    } else {
+                                        LineScrubMode::ExpectCookieValue {
+                                            closing_quote: Some(quote),
+                                            must_consume_next: true,
+                                        }
+                                    };
+                                } else {
+                                    mode = LineScrubMode::ExpectCookieValue {
+                                        closing_quote: None,
+                                        must_consume_next: word_ends_with_semicolon(value),
+                                    };
+                                }
+                            } else if let Some(quote) = opening_quote {
+                                mode = if closed {
+                                    LineScrubMode::Normal
+                                } else {
+                                    LineScrubMode::ExpectAuthValue {
+                                        closing_quote: Some(quote),
+                                    }
+                                };
+                            }
+                        }
+                        continue;
+                    }
+                    HeaderWordMatch::AuthScheme { opening_quote } => {
+                        out.push_str(word);
+                        mode = LineScrubMode::ExpectAuthValue {
+                            closing_quote: opening_quote,
+                        };
+                        continue;
+                    }
+                }
             }
 
             let scrubbed =
@@ -548,6 +666,15 @@ impl PseudonymTable {
         }
 
         out
+    }
+
+    fn emit_secret_word(&mut self, word: &str, out: &mut String) {
+        self.stats.credentials_scrubbed = self.stats.credentials_scrubbed.saturating_add(1);
+        let (lead, core, trail) = peel_punctuation(word);
+        let token = self.pseudonym(PseudonymCategory::Secret, core);
+        out.push_str(lead);
+        out.push_str(&token);
+        out.push_str(trail);
     }
 
     fn scrub_single_token(
@@ -581,32 +708,10 @@ impl PseudonymTable {
         known_repos: &[String],
         strict_shell_arg: bool,
     ) -> String {
-        // 1. Key=Value secret assignments (`API_KEY=...`, `password=...`, `token=...`).
-        if let Some((key, val)) = core.split_once('=') {
-            let lower_key = key.to_ascii_lowercase();
-            if !val.is_empty()
-                && (lower_key.contains("token")
-                    || lower_key.contains("secret")
-                    || lower_key.contains("password")
-                    || lower_key.contains("passwd")
-                    || lower_key.contains("api_key")
-                    || lower_key.contains("apikey")
-                    || lower_key.contains("credential"))
-            {
-                self.stats.credentials_scrubbed = self.stats.credentials_scrubbed.saturating_add(1);
-                let token = self.pseudonym(PseudonymCategory::Secret, val);
-                return format!("{key}={token}");
-            }
-            if looks_like_url(val) || looks_like_filesystem_path(val) {
-                let scrubbed_val = self.scrub_core_token(
-                    val,
-                    known_usernames,
-                    known_hostnames,
-                    known_repos,
-                    strict_shell_arg,
-                );
-                return format!("{key}={scrubbed_val}");
-            }
+        // 1. URLs FIRST so URLs carrying `?token=...`, `/secret-billing?page=1`, or
+        //    `?next=https://...` never bypass URL scrubbing via `split_once('=')`.
+        if looks_like_url(core) {
+            return self.scrub_url(core);
         }
 
         // 2. Known credential token prefixes (`ghp_`, `sk-`, `AKIA`, `AIza`, JWT, etc.).
@@ -615,24 +720,55 @@ impl PseudonymTable {
             return self.pseudonym(PseudonymCategory::Secret, core);
         }
 
-        // 3. URLs (`https://...`, `http://...`, `ssh://...`, `postgres://...`, `git://...`).
-        if looks_like_url(core) {
-            if let Some(scheme_pos) = core.find("://") {
-                if let Some((scheme, after)) = core.split_at_checked(scheme_pos) {
-                    if after.contains('@') {
-                        self.stats.credentials_scrubbed =
-                            self.stats.credentials_scrubbed.saturating_add(1);
-                    }
-                    self.stats.urls_scrubbed = self.stats.urls_scrubbed.saturating_add(1);
-                    let token = self.pseudonym(PseudonymCategory::Url, core);
-                    return format!("{scheme}://{token}");
+        // 3. Query-string tokens (`?next=https://...&token=abc` or
+        //    `login?next=https://...&token=abc`) so embedded URLs and query secrets are always
+        //    scrubbed even when preceded by a relative path segment.
+        if let Some((before_q, query_body)) = core.split_once('?') {
+            if query_body.contains('=') {
+                let scrubbed_query = self.scrub_query_params(
+                    query_body,
+                    known_usernames,
+                    known_hostnames,
+                    known_repos,
+                    strict_shell_arg,
+                );
+                if before_q.is_empty() {
+                    return format!("?{scrubbed_query}");
                 }
+                let scrubbed_head = self.scrub_core_token(
+                    before_q,
+                    known_usernames,
+                    known_hostnames,
+                    known_repos,
+                    strict_shell_arg,
+                );
+                return format!("{scrubbed_head}?{scrubbed_query}");
             }
-            self.stats.urls_scrubbed = self.stats.urls_scrubbed.saturating_add(1);
-            return self.pseudonym(PseudonymCategory::Url, core);
         }
 
-        // 4. Email addresses (`alice@corp.example.com`) and SSH user@host targets.
+        // 4. Key=Value assignments where `key` is strictly a valid identifier or CLI flag.
+        if let Some((key, val)) = core.split_once('=') {
+            if is_assignment_key(key) && !val.is_empty() {
+                return self.scrub_key_value_pair(
+                    key,
+                    val,
+                    known_usernames,
+                    known_hostnames,
+                    known_repos,
+                    strict_shell_arg,
+                );
+            }
+        }
+
+        // 4b. Colon-prefixed inline URLs (`endpoint:https://user:pass@host/path`).
+        if let Some((prefix, rest)) = core.split_once(':') {
+            if !prefix.is_empty() && looks_like_url(rest) {
+                let scrubbed_url = self.scrub_url(rest);
+                return format!("{prefix}:{scrubbed_url}");
+            }
+        }
+
+        // 5. Email addresses (`alice@corp.example.com`) and SSH user@host targets.
         if looks_like_email(core) {
             self.stats.emails_scrubbed = self.stats.emails_scrubbed.saturating_add(1);
             return self.pseudonym(PseudonymCategory::Email, core);
@@ -645,19 +781,19 @@ impl PseudonymTable {
             return format!("{mapped_user}@{mapped_host}");
         }
 
-        // 5. IPv4 and IPv6 addresses (including optional `:port` or `/cidr`).
+        // 6. IPv4 and IPv6 addresses (including optional `:port` or `/cidr`).
         if let Some((ip_prefix, ip_part, suffix)) = split_ip_token(core) {
             self.stats.ips_scrubbed = self.stats.ips_scrubbed.saturating_add(1);
             let mapped = self.pseudonym(PseudonymCategory::Ip, ip_part);
             return format!("{ip_prefix}{mapped}{suffix}");
         }
 
-        // 6. Filesystem paths (Unix absolute, `~/...`, Windows drive paths).
+        // 7. Filesystem paths (Unix absolute, `~/...`, Windows drive paths).
         if looks_like_filesystem_path(core) {
             return self.scrub_path(core);
         }
 
-        // 7. Explicitly configured known usernames, hostnames, and repository names.
+        // 8. Explicitly configured known usernames, hostnames, and repository names.
         for username in known_usernames {
             if !username.is_empty() && core.eq_ignore_ascii_case(username) {
                 self.stats.usernames_scrubbed = self.stats.usernames_scrubbed.saturating_add(1);
@@ -677,10 +813,11 @@ impl PseudonymTable {
             }
         }
 
-        // 8. FQDN hostnames (`prod-db-01.internal.corp`, `staging.acme.local`).
-        if looks_like_hostname(core) {
+        // 9. FQDN hostnames (`prod-db-01.internal.corp`, optionally with `:port`).
+        if let Some((host, port_suffix)) = split_hostname_with_port(core, 3) {
             self.stats.hostnames_scrubbed = self.stats.hostnames_scrubbed.saturating_add(1);
-            return self.pseudonym(PseudonymCategory::Host, core);
+            let mapped = self.pseudonym(PseudonymCategory::Host, host);
+            return format!("{mapped}{port_suffix}");
         }
 
         if strict_shell_arg {
@@ -688,232 +825,86 @@ impl PseudonymTable {
         }
         core.to_owned()
     }
-}
 
-fn extract_drive_prefix(raw: &str) -> (&str, &str) {
-    let bytes = raw.as_bytes();
-    if bytes.len() >= 2
-        && bytes.first().is_some_and(u8::is_ascii_alphabetic)
-        && bytes.get(1) == Some(&b':')
-    {
-        if let Some((prefix, rest)) = raw.split_at_checked(2) {
-            return (prefix, rest);
+    fn scrub_key_value_pair(
+        &mut self,
+        key: &str,
+        val: &str,
+        known_usernames: &[String],
+        known_hostnames: &[String],
+        known_repos: &[String],
+        strict_shell_arg: bool,
+    ) -> String {
+        if is_secret_assignment_key(key) {
+            self.stats.credentials_scrubbed = self.stats.credentials_scrubbed.saturating_add(1);
+            let (open_q, inner, close_q) = peel_outer_quotes(val);
+            let token = self.pseudonym(PseudonymCategory::Secret, inner);
+            return format!("{key}={open_q}{token}{close_q}");
         }
+        if !looks_like_url(val) && val.contains('&') && val.contains('=') {
+            let scrubbed_val = self.scrub_query_params(
+                val,
+                known_usernames,
+                known_hostnames,
+                known_repos,
+                strict_shell_arg,
+            );
+            return format!("{key}={scrubbed_val}");
+        }
+        let scrubbed_val = self.scrub_single_token(
+            val,
+            known_usernames,
+            known_hostnames,
+            known_repos,
+            strict_shell_arg,
+        );
+        format!("{key}={scrubbed_val}")
     }
-    ("", raw)
-}
 
-fn is_generic_segment(segment: &str) -> bool {
-    GENERIC_PATH_SEGMENTS.contains(&segment)
-}
-
-fn split_known_extension(segment: &str) -> Option<(&str, &str)> {
-    let dot_pos = segment.rfind('.')?;
-    if dot_pos == 0 {
-        return None;
-    }
-    let (stem, dot_ext) = segment.split_at_checked(dot_pos)?;
-    let ext = dot_ext.strip_prefix('.')?;
-    let lower_ext = ext.to_ascii_lowercase();
-    if KNOWN_EXTENSIONS.contains(&lower_ext.as_str()) {
-        Some((stem, ext))
-    } else {
-        None
-    }
-}
-
-fn peel_punctuation(word: &str) -> (&str, &str, &str) {
-    let keep_bracketed_ipv6 = word.starts_with('[') && word.contains("]:");
-    let lead_bytes: usize = if keep_bracketed_ipv6 {
-        0
-    } else {
-        word.chars()
-            .take_while(|ch| matches!(ch, '(' | '[' | '{' | '"' | '\'' | '`' | '<'))
-            .map(char::len_utf8)
-            .sum()
-    };
-    let Some((lead, after_lead)) = word.split_at_checked(lead_bytes) else {
-        return ("", word, "");
-    };
-    let trail_bytes: usize = after_lead
-        .chars()
-        .rev()
-        .take_while(|ch| {
-            matches!(
-                ch,
-                ')' | ']' | '}' | '"' | '\'' | '`' | '>' | ',' | ';' | '.' | '!' | '?'
-            )
-        })
-        .map(char::len_utf8)
-        .sum();
-    let core_len = after_lead.len().saturating_sub(trail_bytes);
-    let Some((core, trail)) = after_lead.split_at_checked(core_len) else {
-        return (lead, after_lead, "");
-    };
-    (lead, core, trail)
-}
-
-fn is_secret_token(core: &str) -> bool {
-    if core.len() < 12 {
-        return false;
-    }
-    SECRET_TOKEN_PREFIXES
-        .iter()
-        .any(|prefix| core.starts_with(prefix))
-}
-
-fn looks_like_url(core: &str) -> bool {
-    let Some(pos) = core.find("://") else {
-        return false;
-    };
-    let Some((scheme, rest)) = core.split_at_checked(pos) else {
-        return false;
-    };
-    !scheme.is_empty()
-        && scheme
-            .bytes()
-            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'+' | b'-' | b'.'))
-        && rest.len() > 3
-}
-
-fn looks_like_email(core: &str) -> bool {
-    let Some((local, domain)) = core.split_once('@') else {
-        return false;
-    };
-    if local.is_empty() || domain.is_empty() || domain.contains('@') || !domain.contains('.') {
-        return false;
-    }
-    if local.contains('/') || local.contains('\\') || domain.contains('/') || domain.contains('\\')
-    {
-        return false;
-    }
-    let valid_local = local
-        .bytes()
-        .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'.' | b'_' | b'-' | b'+'));
-    let valid_domain = domain.split('.').all(|label| {
-        !label.is_empty()
-            && label
-                .bytes()
-                .all(|byte| byte.is_ascii_alphanumeric() || byte == b'-')
-    });
-    valid_local && valid_domain
-}
-
-fn split_user_at_host(core: &str) -> Option<(&str, &str)> {
-    let (user, host_with_path) = core.split_once('@')?;
-    if user.is_empty()
-        || !user
-            .bytes()
-            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'_' | b'-' | b'.'))
-    {
-        return None;
-    }
-    let host = host_with_path.split(':').next()?;
-    if host.is_empty() || host.contains('/') || host.contains('\\') {
-        return None;
-    }
-    if host
-        .bytes()
-        .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'.'))
-    {
-        Some((user, host))
-    } else {
-        None
-    }
-}
-
-fn split_ip_token(core: &str) -> Option<(&str, &str, &str)> {
-    // Handle bracketed IPv6 `[2001:db8::1]:8080`.
-    if let Some(after_open) = core.strip_prefix('[') {
-        if let Some((inner, _)) = after_open.split_once(']') {
-            if inner.parse::<std::net::Ipv6Addr>().is_ok() {
-                let close_offset = 1_usize.checked_add(inner.len())?;
-                let (_, suffix) = core.split_at_checked(close_offset)?;
-                return Some(("[", inner, suffix));
+    fn scrub_query_params(
+        &mut self,
+        query: &str,
+        known_usernames: &[String],
+        known_hostnames: &[String],
+        known_repos: &[String],
+        strict_shell_arg: bool,
+    ) -> String {
+        let mut parts = Vec::new();
+        for segment in query.split('&') {
+            if let Some((key, val)) = segment.split_once('=') {
+                if is_assignment_key(key) && !val.is_empty() {
+                    parts.push(self.scrub_key_value_pair(
+                        key,
+                        val,
+                        known_usernames,
+                        known_hostnames,
+                        known_repos,
+                        strict_shell_arg,
+                    ));
+                    continue;
+                }
             }
+            parts.push(self.scrub_single_token(
+                segment,
+                known_usernames,
+                known_hostnames,
+                known_repos,
+                strict_shell_arg,
+            ));
         }
+        parts.join("&")
     }
-    // Check CIDR suffix (`10.0.0.1/24` or `2001:db8::/32`).
-    if let Some((addr, cidr)) = core.split_once('/') {
-        if cidr.bytes().all(|byte| byte.is_ascii_digit())
-            && !cidr.is_empty()
-            && (addr.parse::<std::net::Ipv4Addr>().is_ok()
-                || addr.parse::<std::net::Ipv6Addr>().is_ok())
-        {
-            let suffix_pos = addr.len();
-            let (_, suffix) = core.split_at_checked(suffix_pos)?;
-            return Some(("", addr, suffix));
-        }
-    }
-    // Check IPv4 with optional `:port`.
-    if let Some((addr, port)) = core.split_once(':') {
-        if port.bytes().all(|byte| byte.is_ascii_digit())
-            && !port.is_empty()
-            && addr.parse::<std::net::Ipv4Addr>().is_ok()
-        {
-            let suffix_pos = addr.len();
-            let (_, suffix) = core.split_at_checked(suffix_pos)?;
-            return Some(("", addr, suffix));
-        }
-    }
-    if core.parse::<std::net::Ipv4Addr>().is_ok() || core.parse::<std::net::Ipv6Addr>().is_ok() {
-        return Some(("", core, ""));
-    }
-    None
 }
 
-pub(crate) fn looks_like_filesystem_path(core: &str) -> bool {
-    if core.len() < 2 {
-        return false;
+fn leading_open_quote(word: &str) -> Option<char> {
+    let first = word.chars().next()?;
+    if !matches!(first, '"' | '\'') {
+        return None;
     }
-    if core.starts_with("~/") || core.starts_with("~\\") {
-        return true;
+    let after_first = word.get(first.len_utf8()..)?;
+    if word_closes_quote(after_first, first) {
+        None
+    } else {
+        Some(first)
     }
-    if core.starts_with('/') && core.len() > 1 {
-        return true;
-    }
-    let bytes = core.as_bytes();
-    bytes.len() >= 3
-        && bytes.first().is_some_and(u8::is_ascii_alphabetic)
-        && bytes.get(1) == Some(&b':')
-        && matches!(bytes.get(2), Some(b'\\' | b'/'))
-}
-
-fn looks_like_hostname(core: &str) -> bool {
-    let labels: Vec<&str> = core.split('.').collect();
-    if labels.len() < 3 {
-        return false;
-    }
-    let Some(tld) = labels.last() else {
-        return false;
-    };
-    let lower_tld = tld.to_ascii_lowercase();
-    let known_host_tld = matches!(
-        lower_tld.as_str(),
-        "internal"
-            | "local"
-            | "lan"
-            | "corp"
-            | "home"
-            | "arpa"
-            | "com"
-            | "net"
-            | "org"
-            | "io"
-            | "dev"
-            | "cloud"
-            | "ai"
-    );
-    if !known_host_tld {
-        return false;
-    }
-    labels.iter().all(|label| {
-        !label.is_empty()
-            && label.len() <= 63
-            && !label.starts_with('-')
-            && !label.ends_with('-')
-            && label
-                .bytes()
-                .all(|byte| byte.is_ascii_alphanumeric() || byte == b'-')
-    })
 }
