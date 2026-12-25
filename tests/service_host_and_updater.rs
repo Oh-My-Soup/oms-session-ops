@@ -1022,3 +1022,45 @@ fn service_manifest_debug_redacts_all_sensitive_env_keys_urls_and_inline_tokens(
     assert!(debug_str.contains("\"OMS_LOG_LEVEL\": \"info\""));
     assert!(debug_str.contains("proxy.internal:8080"));
 }
+
+#[test]
+fn service_manifest_debug_redacts_endpoint_quoted_argument_secrets_and_compact_json() {
+    let mut manifest = sample_service_manifest();
+    manifest.endpoint =
+        "https://epuser:eppass99@daemon.internal:8443/rpc?a=1&token=eptok88".to_owned();
+    manifest.arguments = vec![
+        "service".to_owned(),
+        "run".to_owned(),
+        "--proxy=\"https://user:hunter2@proxy.internal:8080\"".to_owned(),
+        "--endpoint=\"https://user:hunter2@api.internal/v1?a=1&b=2\"".to_owned(),
+        "--arg=\"ghp_1234567890abcdef1234567890abcdef\"".to_owned(),
+        "{\"password\":\"rawpass99\",\"url\":\"https://alice:hunter2@api.internal/v1\"}".to_owned(),
+    ];
+
+    let debug_str = format!("{manifest:?}");
+    for leaked in [
+        "epuser",
+        "eppass99",
+        "eptok88",
+        "user:hunter2",
+        "hunter2",
+        "ghp_1234567890",
+        "rawpass99",
+        "alice:hunter2",
+    ] {
+        assert!(
+            !debug_str.contains(leaked),
+            "ServiceManifest Debug leaked `{leaked}`:\n{debug_str}"
+        );
+    }
+
+    assert!(debug_str.contains("daemon.internal:8443/rpc?a=1&token=[REDACTED]"));
+    assert!(debug_str.contains("proxy.internal:8080"));
+    assert!(debug_str.contains("api.internal/v1?a=1&b=2"));
+    assert!(debug_str.contains("[REDACTED]"));
+
+    // Standard non-secret Unix socket endpoint stays intact in Debug output.
+    let clean_manifest = sample_service_manifest();
+    let clean_debug = format!("{clean_manifest:?}");
+    assert!(clean_debug.contains("/run/user/1000/oms-work.sock"));
+}

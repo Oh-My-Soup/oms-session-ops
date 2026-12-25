@@ -763,3 +763,85 @@ fn css_token_validator_rejects_external_resource_functions_urls_and_unbalanced_d
     .expect_err("export with image-set CSS token must fail closed");
     assert!(matches!(export_err, SessionOpsError::SecurityPolicy(_)));
 }
+
+#[test]
+fn html_export_file_writer_refuses_symlinked_grandparent_parent_and_leaf_targets() {
+    #[cfg(unix)]
+    {
+        let session = import_session_from_str(
+            ForeignSource::Claude,
+            CLAUDE_SAMPLE_JSONL,
+            &ImportLimits::default(),
+            &ImportMetadataHint::default(),
+        )
+        .expect("import sample session");
+        let options = HtmlExportOptions::default();
+
+        let temp_dir = TempDir::new().expect("tempdir");
+        let real_root = temp_dir.path().join("real-root");
+        let nested_exports = real_root.join("level-one").join("exports");
+        fs::create_dir_all(&nested_exports).expect("create exports dir");
+        let real_report = nested_exports.join("session.html");
+        fs::write(&real_report, b"original-untouched-report").expect("seed original report");
+
+        // 1. Symlinked grandparent directory must fail closed without touching target or leaving
+        //    temporary files.
+        let sym_grandparent = temp_dir.path().join("sym-grandparent");
+        std::os::unix::fs::symlink(&real_root, &sym_grandparent)
+            .expect("create symlinked grandparent");
+        let gp_err = write_session_html_file(
+            &session,
+            &sym_grandparent
+                .join("level-one")
+                .join("exports")
+                .join("session.html"),
+            &options,
+        )
+        .expect_err("HTML export through symlinked grandparent must fail closed");
+        assert!(matches!(gp_err, SessionOpsError::SecurityPolicy(_)));
+        assert_eq!(
+            fs::read(&real_report).expect("read original report"),
+            b"original-untouched-report"
+        );
+        let entries: Vec<_> = fs::read_dir(&nested_exports)
+            .expect("read exports dir")
+            .collect::<Result<Vec<_>, _>>()
+            .expect("dir entries");
+        assert_eq!(entries.len(), 1, "rejected write must leave no temp files");
+
+        // 2. Symlinked parent directory must fail closed.
+        let sym_parent = temp_dir.path().join("sym-parent");
+        std::os::unix::fs::symlink(&nested_exports, &sym_parent).expect("create symlinked parent");
+        let parent_err =
+            write_session_html_file(&session, &sym_parent.join("session.html"), &options)
+                .expect_err("HTML export through symlinked parent must fail closed");
+        assert!(matches!(parent_err, SessionOpsError::SecurityPolicy(_)));
+        assert_eq!(
+            fs::read(&real_report).expect("read original report"),
+            b"original-untouched-report"
+        );
+
+        // 3. Symlinked leaf (pointing to existing file or dangling) must fail closed.
+        let sym_leaf = temp_dir.path().join("sym-leaf.html");
+        std::os::unix::fs::symlink(&real_report, &sym_leaf).expect("create leaf symlink");
+        let leaf_err = write_session_html_file(&session, &sym_leaf, &options)
+            .expect_err("HTML export to symlinked leaf must fail closed");
+        assert!(matches!(leaf_err, SessionOpsError::SecurityPolicy(_)));
+        assert_eq!(
+            fs::read(&real_report).expect("read original report"),
+            b"original-untouched-report"
+        );
+
+        let dangling_target = temp_dir.path().join("must-never-exist.html");
+        let dangling_leaf = temp_dir.path().join("dangling-leaf.html");
+        std::os::unix::fs::symlink(&dangling_target, &dangling_leaf)
+            .expect("create dangling leaf symlink");
+        let dangling_err = write_session_html_file(&session, &dangling_leaf, &options)
+            .expect_err("HTML export to dangling symlink must fail closed");
+        assert!(matches!(dangling_err, SessionOpsError::SecurityPolicy(_)));
+        assert!(
+            !dangling_target.exists(),
+            "rejected dangling symlink write must never create target"
+        );
+    }
+}

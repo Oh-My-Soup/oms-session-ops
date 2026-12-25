@@ -1195,6 +1195,106 @@ fn anonymizer_scrubs_compact_json_sensitive_headers_and_secrets_in_free_text() {
     assert!(scrubbed.contains("https://url_"));
 }
 
+#[test]
+fn anonymizer_scrubs_compact_json_arrays_of_objects_and_nested_collections_in_free_text() {
+    let salt = SecretSalt::new(b"compact-json-arrays-salt").expect("salt");
+    let mut cfg = AnonymizerConfig::with_salt(salt);
+    cfg.known_usernames.push("alice".to_owned());
+    let mut anon = SessionAnonymizer::new(cfg);
+
+    let payload = concat!(
+        "[{\"name\":\"alice\"},{\"X-Api-Key\":\"rawkey999\"}]\n",
+        "[{\"a\":1},{\"password\":\"compactpass101\"}]\n",
+        "[{\"a\":1},{\"Authorization\":\"Bearer secretjwt123\"}]\n",
+        "[{\"a\":1},{\"Authorization\":\"Bearer multijwt456\"},{\"Cookie\":\"sid=cook111; csrf=cook222\"},{\"next\":\"keepme\"}]\n",
+        "{\"items\":[{\"name\":\"alice\"},{\"X-Api-Key\":\"nestedarrkey777\"},{\"url\":\"https://alice:hunter2@corp.internal/v1?a=1&token=arrtok888\"}]}\n",
+        "[[{\"password\":\"deepnestedpass999\"}]]\n",
+        "[{\"name\":\"Authorization\",\"value\":\"Bearer pairvaljwt333\"}]\n",
+        "--payload='{\"password\":\"flagjsonpass555\",\"url\":\"https://alice:hunter2@corp.internal/x\"}'"
+    );
+
+    let scrubbed = anon.anonymize_text(payload);
+    for leaked in [
+        "alice",
+        "rawkey999",
+        "compactpass101",
+        "secretjwt123",
+        "multijwt456",
+        "cook111",
+        "cook222",
+        "nestedarrkey777",
+        "hunter2",
+        "corp.internal",
+        "arrtok888",
+        "deepnestedpass999",
+        "pairvaljwt333",
+        "flagjsonpass555",
+    ] {
+        assert!(
+            !scrubbed.contains(leaked),
+            "compact JSON array free text leaked `{leaked}`:\n{scrubbed}"
+        );
+    }
+
+    assert!(scrubbed.contains("\"a\":1"));
+    assert!(scrubbed.contains("\"next\":\"keepme\""));
+    assert!(scrubbed.contains("secret_"));
+    assert!(scrubbed.contains("https://url_"));
+    assert!(scrubbed.contains("user_1"));
+}
+
+#[test]
+fn error_redactor_scrubs_quoted_key_values_compact_json_secrets_and_embedded_urls() {
+    let raw_diag = concat!(
+        "spawn failed: --proxy=\"https://user:hunter2@proxy.internal:8080\" ",
+        "--endpoint=\"https://user:hunter2@api.internal/v1?a=1&b=2\" ",
+        "--url=\"https://user:hunter2@api.internal/v1?a=1&token=qtok99&b=2\" ",
+        "--arg=\"ghp_1234567890abcdef1234567890abcdef\" ",
+        "--alt='sk-ant-api03-secretvalue123456' ",
+        "--payload='{\"password\":\"flagpass77\",\"url\":\"https://bob:pass42@svc.internal/x\"}' ",
+        "--format=\"json\"\n",
+        "{\"password\":\"rawpass99\",\"url\":\"https://alice:hunter2@api.internal/v1\"}\n",
+        "[{\"a\":1},{\"password\":\"compactpass101\"},{\"url\":\"https://alice:hunter2@api.internal/v1?a=1&token=jsontok77\"}]\n",
+        "{\"password\": \"spacedpass88\", \"input_tokens\": 120, \"next\": \"keepme\"}"
+    );
+
+    let direct = redact_diagnostic_text(raw_diag);
+    let err = SessionOpsError::Network(raw_diag.to_owned());
+    let display = format!("{err}");
+    let debug = format!("{err:?}");
+
+    for rendered in [&direct, &display, &debug] {
+        for leaked in [
+            "user:hunter2",
+            "hunter2",
+            "qtok99",
+            "ghp_1234567890",
+            "sk-ant-api03",
+            "flagpass77",
+            "bob:pass42",
+            "pass42",
+            "rawpass99",
+            "alice:hunter2",
+            "compactpass101",
+            "jsontok77",
+            "spacedpass88",
+        ] {
+            assert!(
+                !rendered.contains(leaked),
+                "diagnostic output leaked `{leaked}`:\n{rendered}"
+            );
+        }
+        assert!(rendered.contains("proxy.internal:8080"));
+        assert!(rendered.contains("api.internal/v1?a=1&b=2"));
+        assert!(
+            rendered.contains("--format=\\\"json\\\"") || rendered.contains("--format=\"json\"")
+        );
+        assert!(rendered.contains("120"));
+        assert!(rendered.contains("keepme"));
+        assert!(rendered.contains(REDACTED_SECRET_PLACEHOLDER));
+    }
+}
+
 fn build_sample_session(
     id: &str,
     cwd: &str,

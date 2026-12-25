@@ -585,7 +585,6 @@ fn skill_registry_integrity_check_fails_closed_on_internal_and_dangling_skill_di
 
     let primary_name = SkillName::new("rust-audit").expect("name");
     let primary_dir = manager.root().join("rust-audit");
-    let other_dir = manager.root().join("other-skill");
 
     // Legitimately removed skill directory reports MissingFiles cleanly.
     fs::remove_dir_all(&primary_dir).expect("remove primary dir");
@@ -598,6 +597,8 @@ fn skill_registry_integrity_check_fails_closed_on_internal_and_dangling_skill_di
 
     #[cfg(unix)]
     {
+        let other_dir = manager.root().join("other-skill");
+
         // Internal symlink staying inside `skills_root` must fail closed with SecurityPolicy,
         // never downgraded to MissingFiles or Verified.
         std::os::unix::fs::symlink(&other_dir, &primary_dir)
@@ -636,5 +637,204 @@ fn skill_registry_integrity_check_fails_closed_on_internal_and_dangling_skill_di
             .verify_integrity(&scoped_name)
             .expect_err("internal symlink at @scope dir must fail closed");
         assert!(matches!(scope_err, SessionOpsError::SecurityPolicy(_)));
+    }
+}
+
+#[test]
+fn skill_registry_rejects_internal_scope_and_leaf_symlinks_on_install_remove_open_and_source_dir() {
+    #[cfg(unix)]
+    {
+        let temp_dir = TempDir::new().expect("tempdir");
+
+        // 1. SkillRegistryManager::open refuses symlinked grandparent/parent/leaf before creating
+        //    any directories on disk.
+        let real_parent = temp_dir.path().join("real-parent");
+        let real_sub = real_parent.join("sub");
+        fs::create_dir_all(&real_sub).expect("create real sub");
+        let sym_grandparent = temp_dir.path().join("sym-grandparent");
+        std::os::unix::fs::symlink(&real_parent, &sym_grandparent)
+            .expect("create symlinked grandparent");
+
+        let open_ancestor_err =
+            SkillRegistryManager::open(&sym_grandparent.join("sub").join("skills"))
+                .expect_err("open through symlinked grandparent must fail closed");
+        assert!(matches!(
+            open_ancestor_err,
+            SessionOpsError::SecurityPolicy(_)
+        ));
+        assert!(
+            !real_sub.join("skills").exists(),
+            "rejected open must not create skills directory behind symlinked grandparent"
+        );
+
+        let sym_root_leaf = temp_dir.path().join("sym-skills-root");
+        std::os::unix::fs::symlink(&real_sub, &sym_root_leaf).expect("create symlinked leaf root");
+        let open_leaf_err = SkillRegistryManager::open(&sym_root_leaf)
+            .expect_err("open on symlinked root directory must fail closed");
+        assert!(matches!(open_leaf_err, SessionOpsError::SecurityPolicy(_)));
+
+        // 2. install() and remove() refuse internal `@scope` symlinks pointing to another skill
+        //    without writing into or deleting from the target skill.
+        let skills_root = temp_dir.path().join("skills");
+        let manager = SkillRegistryManager::open(&skills_root).expect("open clean registry");
+
+        let other_md = "---\nname: other-skill\ndescription: Innocent sibling skill\n---\nKeep.\n";
+        manager
+            .install(
+                &SkillBundle::from_markdown(other_md),
+                &InstallSkillOptions::default(),
+            )
+            .expect("install sibling skill");
+
+        let scoped_md =
+            "---\nname: @team/scoped-audit\ndescription: Scoped audit skill\n---\nScoped.\n";
+        let scoped_bundle = SkillBundle::from_markdown(scoped_md);
+        let scoped_name = SkillName::new("@team/scoped-audit").expect("scoped name");
+        let other_dir = manager.root().join("other-skill");
+        let sentinel_dir = other_dir.join("scoped-audit");
+        fs::create_dir_all(&sentinel_dir).expect("seed sibling subdir");
+        let sentinel_file = sentinel_dir.join("sentinel.txt");
+        fs::write(&sentinel_file, b"untouched-sibling-data").expect("write sentinel");
+
+        let scope_link = manager.root().join("@team");
+        std::os::unix::fs::symlink(&other_dir, &scope_link)
+            .expect("replace @team with internal symlink to other-skill");
+
+        let install_scope_err = manager
+            .install(
+                &scoped_bundle,
+                &InstallSkillOptions {
+                    overwrite: true,
+                    allow_scripts: false,
+                },
+            )
+            .expect_err("install through internal @scope symlink must fail closed");
+        assert!(matches!(
+            install_scope_err,
+            SessionOpsError::SecurityPolicy(_)
+        ));
+        assert_eq!(
+            fs::read(&sentinel_file).expect("sentinel survived install"),
+            b"untouched-sibling-data"
+        );
+        assert!(
+            !sentinel_dir.join(SKILL_ENTRYPOINT_FILENAME).exists(),
+            "install must not write SKILL.md into symlinked sibling skill"
+        );
+
+        let remove_scope_err = manager
+            .remove(&scoped_name)
+            .expect_err("remove through internal @scope symlink must fail closed");
+        assert!(matches!(
+            remove_scope_err,
+            SessionOpsError::SecurityPolicy(_)
+        ));
+        assert_eq!(
+            fs::read(&sentinel_file).expect("sentinel survived remove"),
+            b"untouched-sibling-data"
+        );
+
+        // Also test removing an ALREADY-REGISTERED scoped skill whose `@team` dir was later
+        // replaced by an internal symlink pointing at `other-skill`.
+        fs::remove_file(&scope_link).expect("remove scope symlink");
+        manager
+            .install(&scoped_bundle, &InstallSkillOptions::default())
+            .expect("install real scoped skill");
+        fs::remove_dir_all(&scope_link).expect("remove real @team dir");
+        std::os::unix::fs::symlink(&other_dir, &scope_link)
+            .expect("swap @team with internal symlink to other-skill");
+
+        let remove_registered_err = manager
+            .remove(&scoped_name)
+            .expect_err("remove of registered skill through @scope symlink must fail closed");
+        assert!(matches!(
+            remove_registered_err,
+            SessionOpsError::SecurityPolicy(_)
+        ));
+        assert_eq!(
+            fs::read(&sentinel_file).expect("sentinel survived registered remove"),
+            b"untouched-sibling-data"
+        );
+        fs::remove_file(&scope_link).expect("clean up scope symlink");
+
+        // 3. Leaf skill dir replaced by an internal or dangling symlink fails closed on both
+        //    install (overwrite) and remove.
+        let primary_name = SkillName::new("rust-audit").expect("name");
+        let primary_dir = manager.root().join("rust-audit");
+        std::os::unix::fs::symlink(&other_dir, &primary_dir)
+            .expect("replace leaf skill dir with internal symlink");
+        let install_leaf_err = manager
+            .install(
+                &SkillBundle::from_markdown(SAMPLE_SKILL_MD),
+                &InstallSkillOptions {
+                    overwrite: true,
+                    allow_scripts: false,
+                },
+            )
+            .expect_err("install over internal leaf symlink must fail closed");
+        assert!(matches!(
+            install_leaf_err,
+            SessionOpsError::SecurityPolicy(_)
+        ));
+        let remove_leaf_err = manager
+            .remove(&primary_name)
+            .expect_err("remove on internal leaf symlink must fail closed");
+        assert!(matches!(
+            remove_leaf_err,
+            SessionOpsError::SecurityPolicy(_)
+        ));
+        assert_eq!(
+            fs::read(&sentinel_file).expect("other-skill untouched after leaf symlink refusal"),
+            b"untouched-sibling-data"
+        );
+
+        fs::remove_file(&primary_dir).expect("remove internal leaf symlink");
+        std::os::unix::fs::symlink(manager.root().join("missing-target"), &primary_dir)
+            .expect("plant dangling leaf symlink");
+        let install_dangling_err = manager
+            .install(
+                &SkillBundle::from_markdown(SAMPLE_SKILL_MD),
+                &InstallSkillOptions {
+                    overwrite: true,
+                    allow_scripts: false,
+                },
+            )
+            .expect_err("install over dangling leaf symlink must fail closed");
+        assert!(matches!(
+            install_dangling_err,
+            SessionOpsError::SecurityPolicy(_)
+        ));
+        let remove_dangling_err = manager
+            .remove(&primary_name)
+            .expect_err("remove on dangling leaf symlink must fail closed");
+        assert!(matches!(
+            remove_dangling_err,
+            SessionOpsError::SecurityPolicy(_)
+        ));
+        fs::remove_file(&primary_dir).expect("clean up dangling leaf symlink");
+
+        // 4. install_from_dir refuses a source directory reached through a symlinked ancestor.
+        let src_skill_dir = real_sub.join("my-local-skill");
+        fs::create_dir_all(&src_skill_dir).expect("create local skill dir");
+        fs::write(
+            src_skill_dir.join(SKILL_ENTRYPOINT_FILENAME),
+            SAMPLE_SKILL_MD,
+        )
+        .expect("write SKILL.md");
+        let src_ancestor_err = manager
+            .install_from_dir(
+                &sym_grandparent.join("sub").join("my-local-skill"),
+                None,
+                &InstallSkillOptions::default(),
+            )
+            .expect_err("install_from_dir through symlinked ancestor must fail closed");
+        assert!(matches!(
+            src_ancestor_err,
+            SessionOpsError::SecurityPolicy(_)
+        ));
+        assert!(
+            !manager.root().join("rust-audit").exists(),
+            "rejected install_from_dir must not install skill"
+        );
     }
 }
