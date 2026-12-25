@@ -9,9 +9,9 @@ use crate::{
     anonymizer::patterns::{
         HeaderWordMatch, detect_header_word, extract_drive_prefix, is_assignment_key,
         is_auth_scheme_word, is_generic_segment, is_secret_assignment_key, is_secret_token,
-        looks_like_email, looks_like_filesystem_path, looks_like_url, peel_outer_quotes,
-        peel_punctuation, split_hostname_with_port, split_ip_token, split_known_extension,
-        split_user_at_host, url_authority_has_userinfo, word_closes_quote,
+        leading_open_quote, looks_like_email, looks_like_filesystem_path, looks_like_url,
+        peel_outer_quotes, peel_punctuation, split_hostname_with_port, split_ip_token,
+        split_known_extension, split_user_at_host, url_authority_has_userinfo, word_closes_quote,
         word_ends_with_semicolon,
     },
     types::SecretSalt,
@@ -512,18 +512,31 @@ impl PseudonymTable {
                 .take_while(|ch| !ch.is_whitespace())
                 .map(char::len_utf8)
                 .sum::<usize>();
-            let Some((word, rest)) = cursor.split_at_checked(word_len) else {
+            let Some((raw_word, rest)) = cursor.split_at_checked(word_len) else {
                 break;
             };
             cursor = rest;
 
-            match mode {
-                LineScrubMode::ExpectAuthValue { closing_quote } => {
-                    let active_quote = closing_quote.or_else(|| leading_open_quote(word));
-                    if is_auth_scheme_word(word) {
-                        out.push_str(word);
+            for word in split_compact_json_segments(raw_word) {
+                match mode {
+                    LineScrubMode::ExpectAuthValue { closing_quote } => {
+                        let active_quote = closing_quote.or_else(|| leading_open_quote(word));
+                        if is_auth_scheme_word(word) {
+                            out.push_str(word);
+                            let closed =
+                                active_quote.is_some_and(|quote| word_closes_quote(word, quote));
+                            mode = if closed {
+                                LineScrubMode::Normal
+                            } else {
+                                LineScrubMode::ExpectAuthValue {
+                                    closing_quote: active_quote,
+                                }
+                            };
+                            continue;
+                        }
+                        self.emit_secret_word(word, &mut out);
                         let closed =
-                            active_quote.is_some_and(|quote| word_closes_quote(word, quote));
+                            active_quote.is_none_or(|quote| word_closes_quote(word, quote));
                         mode = if closed {
                             LineScrubMode::Normal
                         } else {
@@ -533,136 +546,122 @@ impl PseudonymTable {
                         };
                         continue;
                     }
-                    self.emit_secret_word(word, &mut out);
-                    let closed = active_quote.is_none_or(|quote| word_closes_quote(word, quote));
-                    mode = if closed {
-                        LineScrubMode::Normal
-                    } else {
-                        LineScrubMode::ExpectAuthValue {
-                            closing_quote: active_quote,
-                        }
-                    };
-                    continue;
-                }
-                LineScrubMode::ExpectCookieValue {
-                    closing_quote,
-                    must_consume_next,
-                } => {
-                    let active_quote = closing_quote.or_else(|| {
-                        if must_consume_next {
-                            leading_open_quote(word)
-                        } else {
-                            None
-                        }
-                    });
-                    let should_consume =
-                        active_quote.is_some() || must_consume_next || word.contains('=');
-                    if should_consume {
-                        self.emit_secret_word(word, &mut out);
-                        if let Some(quote) = active_quote {
-                            mode = if word_closes_quote(word, quote) {
-                                LineScrubMode::Normal
+                    LineScrubMode::ExpectCookieValue {
+                        closing_quote,
+                        must_consume_next,
+                    } => {
+                        let active_quote = closing_quote.or_else(|| {
+                            if must_consume_next {
+                                leading_open_quote(word)
                             } else {
+                                None
+                            }
+                        });
+                        let should_consume =
+                            active_quote.is_some() || must_consume_next || word.contains('=');
+                        if should_consume {
+                            self.emit_secret_word(word, &mut out);
+                            if let Some(quote) = active_quote {
+                                mode = if word_closes_quote(word, quote) {
+                                    LineScrubMode::Normal
+                                } else {
+                                    LineScrubMode::ExpectCookieValue {
+                                        closing_quote: Some(quote),
+                                        must_consume_next: true,
+                                    }
+                                };
+                            } else {
+                                mode = LineScrubMode::ExpectCookieValue {
+                                    closing_quote: None,
+                                    must_consume_next: word_ends_with_semicolon(word),
+                                };
+                            }
+                            continue;
+                        }
+                        mode = LineScrubMode::Normal;
+                    }
+                    LineScrubMode::Normal => {}
+                }
+
+                if let Some(header_match) = detect_header_word(word) {
+                    match header_match {
+                        HeaderWordMatch::StandaloneHeader {
+                            is_cookie,
+                            opening_quote,
+                        } => {
+                            out.push_str(word);
+                            mode = if is_cookie {
                                 LineScrubMode::ExpectCookieValue {
-                                    closing_quote: Some(quote),
+                                    closing_quote: opening_quote,
                                     must_consume_next: true,
                                 }
-                            };
-                        } else {
-                            mode = LineScrubMode::ExpectCookieValue {
-                                closing_quote: None,
-                                must_consume_next: word_ends_with_semicolon(word),
-                            };
-                        }
-                        continue;
-                    }
-                    mode = LineScrubMode::Normal;
-                }
-                LineScrubMode::Normal => {}
-            }
-
-            if let Some(header_match) = detect_header_word(word) {
-                match header_match {
-                    HeaderWordMatch::StandaloneHeader {
-                        is_cookie,
-                        opening_quote,
-                    } => {
-                        out.push_str(word);
-                        mode = if is_cookie {
-                            LineScrubMode::ExpectCookieValue {
-                                closing_quote: opening_quote,
-                                must_consume_next: true,
-                            }
-                        } else {
-                            LineScrubMode::ExpectAuthValue {
-                                closing_quote: opening_quote,
-                            }
-                        };
-                        continue;
-                    }
-                    HeaderWordMatch::InlineHeader {
-                        prefix,
-                        value,
-                        is_cookie,
-                        opening_quote,
-                    } => {
-                        out.push_str(prefix);
-                        if !is_cookie && is_auth_scheme_word(value) {
-                            out.push_str(value);
-                            let closed =
-                                opening_quote.is_some_and(|quote| word_closes_quote(value, quote));
-                            mode = if closed {
-                                LineScrubMode::Normal
                             } else {
                                 LineScrubMode::ExpectAuthValue {
                                     closing_quote: opening_quote,
                                 }
                             };
-                        } else {
-                            self.emit_secret_word(value, &mut out);
-                            let closed =
-                                opening_quote.is_some_and(|quote| word_closes_quote(value, quote));
-                            if is_cookie {
-                                if let Some(quote) = opening_quote {
-                                    mode = if closed {
-                                        LineScrubMode::Normal
-                                    } else {
-                                        LineScrubMode::ExpectCookieValue {
-                                            closing_quote: Some(quote),
-                                            must_consume_next: true,
-                                        }
-                                    };
-                                } else {
-                                    mode = LineScrubMode::ExpectCookieValue {
-                                        closing_quote: None,
-                                        must_consume_next: word_ends_with_semicolon(value),
-                                    };
-                                }
-                            } else if let Some(quote) = opening_quote {
-                                mode = if closed {
+                            continue;
+                        }
+                        HeaderWordMatch::InlineHeader {
+                            prefix,
+                            value,
+                            is_cookie,
+                            opening_quote,
+                            value_quote_closed,
+                        } => {
+                            out.push_str(prefix);
+                            if !is_cookie && is_auth_scheme_word(value) {
+                                out.push_str(value);
+                                mode = if value_quote_closed {
                                     LineScrubMode::Normal
                                 } else {
                                     LineScrubMode::ExpectAuthValue {
-                                        closing_quote: Some(quote),
+                                        closing_quote: opening_quote,
                                     }
                                 };
+                            } else {
+                                self.emit_secret_word(value, &mut out);
+                                if value_quote_closed {
+                                    mode = LineScrubMode::Normal;
+                                } else if is_cookie {
+                                    if let Some(quote) = opening_quote {
+                                        mode = LineScrubMode::ExpectCookieValue {
+                                            closing_quote: Some(quote),
+                                            must_consume_next: true,
+                                        };
+                                    } else {
+                                        mode = LineScrubMode::ExpectCookieValue {
+                                            closing_quote: None,
+                                            must_consume_next: word_ends_with_semicolon(value),
+                                        };
+                                    }
+                                } else if let Some(quote) = opening_quote {
+                                    mode = LineScrubMode::ExpectAuthValue {
+                                        closing_quote: Some(quote),
+                                    };
+                                }
                             }
+                            continue;
                         }
-                        continue;
-                    }
-                    HeaderWordMatch::AuthScheme { opening_quote } => {
-                        out.push_str(word);
-                        mode = LineScrubMode::ExpectAuthValue {
-                            closing_quote: opening_quote,
-                        };
-                        continue;
+                        HeaderWordMatch::AuthScheme { opening_quote } => {
+                            out.push_str(word);
+                            mode = LineScrubMode::ExpectAuthValue {
+                                closing_quote: opening_quote,
+                            };
+                            continue;
+                        }
                     }
                 }
-            }
 
-            let scrubbed =
-                self.scrub_single_token(word, known_usernames, known_hostnames, known_repos, false);
-            out.push_str(&scrubbed);
+                let scrubbed = self.scrub_single_token(
+                    word,
+                    known_usernames,
+                    known_hostnames,
+                    known_repos,
+                    false,
+                );
+                out.push_str(&scrubbed);
+            }
         }
 
         out
@@ -765,6 +764,22 @@ impl PseudonymTable {
             if !prefix.is_empty() && looks_like_url(rest) {
                 let scrubbed_url = self.scrub_url(rest);
                 return format!("{prefix}:{scrubbed_url}");
+            }
+        }
+
+        // 4c. Compact JSON `"key":"value"` or `'key':'value'` pairs inside free text.
+        for sep in ["\":\"", "':'"] {
+            if let Some((key_part, val_part)) = core.split_once(sep) {
+                if !key_part.is_empty() && !val_part.is_empty() {
+                    let scrubbed_val = self.scrub_core_token(
+                        val_part,
+                        known_usernames,
+                        known_hostnames,
+                        known_repos,
+                        strict_shell_arg,
+                    );
+                    return format!("{key_part}{sep}{scrubbed_val}");
+                }
             }
         }
 
@@ -896,15 +911,40 @@ impl PseudonymTable {
     }
 }
 
-fn leading_open_quote(word: &str) -> Option<char> {
-    let first = word.chars().next()?;
-    if !matches!(first, '"' | '\'') {
-        return None;
+fn split_compact_json_segments(word: &str) -> Vec<&str> {
+    if !word.contains("\":") && !word.contains("':") {
+        return vec![word];
     }
-    let after_first = word.get(first.len_utf8()..)?;
-    if word_closes_quote(after_first, first) {
-        None
-    } else {
-        Some(first)
+    let bytes = word.as_bytes();
+    let mut segments = Vec::new();
+    let mut seg_start: usize = 0;
+    let mut idx: usize = 0;
+    while idx < bytes.len() {
+        let cur = bytes.get(idx).copied();
+        let next = bytes.get(idx.saturating_add(1)).copied();
+        let prev = idx.checked_sub(1).and_then(|pos| bytes.get(pos).copied());
+        let break_after = (cur == Some(b',') && matches!(next, Some(b'"' | b'\'')))
+            || (cur == Some(b':')
+                && matches!(prev, Some(b'"' | b'\''))
+                && matches!(next, Some(b'{' | b'[')));
+        if break_after {
+            let split_at = idx.saturating_add(1);
+            if let Some(chunk) = word.get(seg_start..split_at) {
+                if !chunk.is_empty() {
+                    segments.push(chunk);
+                }
+                seg_start = split_at;
+            }
+        }
+        idx = idx.saturating_add(1);
     }
+    if let Some(tail) = word.get(seg_start..) {
+        if !tail.is_empty() {
+            segments.push(tail);
+        }
+    }
+    if segments.is_empty() {
+        segments.push(word);
+    }
+    segments
 }

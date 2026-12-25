@@ -200,7 +200,7 @@ pub(crate) fn open_regular_file_no_symlinks(
         .parent()
         .filter(|dir| !dir.as_os_str().is_empty())
         .unwrap_or_else(|| Path::new("."));
-    reject_symlink_ancestors(parent)?;
+    reject_symlink_ancestors(parent, false, "access transcript")?;
 
     let root = ConfinedRoot::open(parent).map_err(map_confined_open_error)?;
     let file = root
@@ -232,7 +232,14 @@ fn clean_relative_slash_path(path: &Path) -> Option<String> {
     }
 }
 
-fn reject_symlink_ancestors(dir: &Path) -> Result<(), SessionOpsError> {
+/// Verify that `dir` and every ancestor directory above it are real directories and not symbolic
+/// links (`CS-34`). When `allow_missing_tail` is `true`, stops once a not-yet-created suffix
+/// component is encountered so callers can safely create missing subdirectories afterward.
+pub(crate) fn reject_symlink_ancestors(
+    dir: &Path,
+    allow_missing_tail: bool,
+    operation: &str,
+) -> Result<(), SessionOpsError> {
     let mut acc = PathBuf::new();
     let mut depth_after_root: usize = 0;
     for component in dir.components() {
@@ -248,34 +255,54 @@ fn reject_symlink_ancestors(dir: &Path) -> Result<(), SessionOpsError> {
             Component::ParentDir => {
                 acc.push("..");
                 depth_after_root = depth_after_root.saturating_add(1);
-                check_not_symlink_dir(&acc, depth_after_root)?;
+                if !check_not_symlink_dir(&acc, depth_after_root, allow_missing_tail, operation)? {
+                    return Ok(());
+                }
             }
             Component::Normal(seg) => {
                 acc.push(seg);
                 depth_after_root = depth_after_root.saturating_add(1);
-                check_not_symlink_dir(&acc, depth_after_root)?;
+                if !check_not_symlink_dir(&acc, depth_after_root, allow_missing_tail, operation)? {
+                    return Ok(());
+                }
             }
         }
     }
     Ok(())
 }
 
-fn check_not_symlink_dir(path: &Path, depth_after_root: usize) -> Result<(), SessionOpsError> {
+fn check_not_symlink_dir(
+    path: &Path,
+    depth_after_root: usize,
+    allow_missing_tail: bool,
+    operation: &str,
+) -> Result<bool, SessionOpsError> {
     // On macOS, `/var`, `/tmp`, and `/etc` are immutable OS symlinks to `/private/*`.
     #[cfg(target_os = "macos")]
     if depth_after_root == 1
         && (path == Path::new("/var") || path == Path::new("/tmp") || path == Path::new("/etc"))
     {
-        return Ok(());
+        return Ok(true);
     }
     let _ = depth_after_root;
-    let meta = fs::symlink_metadata(path)?;
+    let meta = match fs::symlink_metadata(path) {
+        Ok(meta) => meta,
+        Err(err) if allow_missing_tail && err.kind() == std::io::ErrorKind::NotFound => {
+            return Ok(false);
+        }
+        Err(err) => return Err(SessionOpsError::from(err)),
+    };
     if meta.file_type().is_symlink() {
-        return Err(SessionOpsError::SecurityPolicy(
-            "refusing to access transcript through a symbolic link parent directory".to_owned(),
-        ));
+        return Err(SessionOpsError::SecurityPolicy(format!(
+            "refusing to {operation} through a symbolic link ancestor directory"
+        )));
     }
-    Ok(())
+    if !meta.file_type().is_dir() {
+        return Err(SessionOpsError::SecurityPolicy(format!(
+            "refusing to {operation} through a non-directory ancestor path"
+        )));
+    }
+    Ok(true)
 }
 
 fn map_confined_open_error(error: FsSafeError) -> SessionOpsError {

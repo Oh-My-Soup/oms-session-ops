@@ -17,8 +17,10 @@ use std::{
 
 use oms_contracts::ContentDigest;
 use oms_platform_fs_safe::{
-    ConfinedRoot, EntryKind, WalkConfig, WalkLimitReason, WorkspaceBoundary,
-    validate_relative_path, walk_confined,
+    CaseCollisionTracker, ConfinedRoot, EntryKind, FsSafeError, WalkConfig, WalkLimitReason,
+    WorkspaceBoundary, is_reserved_metadata_component,
+    names::{may_be_same_name, name_key},
+    walk_confined,
 };
 use oms_platform_user::private;
 use semver::Version;
@@ -408,7 +410,7 @@ impl SkillRegistryManager {
         }
 
         let skill_dir = self.confined_skill_dir(&name)?;
-        if skill_dir.exists() {
+        if path_entry_exists_nofollow(&skill_dir)? {
             remove_confined_tree(&self.boundary, &skill_dir)?;
         }
         create_confined_dir_all(&self.boundary, &skill_dir)?;
@@ -555,8 +557,11 @@ impl SkillRegistryManager {
             )));
         };
         let integrity_status = self.verify_record_integrity(&record)?;
-        let skill_dir = self.confined_skill_dir(name)?;
-        let confined = ConfinedRoot::open(&skill_dir)?;
+        let Some(confined) = self.open_installed_skill_root(name)? else {
+            return Err(SessionOpsError::NotFound(format!(
+                "installed skill `{name}` files are missing from disk"
+            )));
+        };
         let read = confined.read_file_bounded(SKILL_ENTRYPOINT_FILENAME, MAX_SKILL_FILE_BYTES)?;
         if read.truncated {
             return Err(SessionOpsError::LimitExceeded {
@@ -594,7 +599,7 @@ impl SkillRegistryManager {
         let mut state = self.load_state()?;
         let existed = state.skills.remove(name).is_some();
         let skill_dir = self.confined_skill_dir(name)?;
-        if skill_dir.exists() {
+        if path_entry_exists_nofollow(&skill_dir)? {
             remove_confined_tree(&self.boundary, &skill_dir)?;
             // Prune now-empty `@scope` parent dir for scoped skills.
             if name.as_str().starts_with('@') {
@@ -646,11 +651,7 @@ impl SkillRegistryManager {
         &self,
         record: &InstalledSkillRecord,
     ) -> Result<SkillIntegrityStatus, SessionOpsError> {
-        let skill_dir = self.confined_skill_dir(&record.name)?;
-        if !skill_dir.exists() {
-            return Ok(SkillIntegrityStatus::MissingFiles);
-        }
-        let Ok(confined) = ConfinedRoot::open(&skill_dir) else {
+        let Some(confined) = self.open_installed_skill_root(&record.name)? else {
             return Ok(SkillIntegrityStatus::MissingFiles);
         };
         let walk_config = WalkConfig {
@@ -728,6 +729,45 @@ impl SkillRegistryManager {
         }
     }
 
+    fn open_installed_skill_root(
+        &self,
+        name: &SkillName,
+    ) -> Result<Option<ConfinedRoot>, SessionOpsError> {
+        let mut cursor = self.root_path.clone();
+        for component in name.relative_storage_dir().split('/') {
+            cursor.push(component);
+            match fs::symlink_metadata(&cursor) {
+                Ok(meta) => {
+                    if meta.file_type().is_symlink() {
+                        return Err(SessionOpsError::SecurityPolicy(format!(
+                            "installed skill `{name}` directory path contains forbidden symlink"
+                        )));
+                    }
+                    if !meta.file_type().is_dir() {
+                        return Err(SessionOpsError::SecurityPolicy(format!(
+                            "installed skill `{name}` path is not a directory"
+                        )));
+                    }
+                }
+                Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+                Err(err) => return Err(SessionOpsError::from(err)),
+            }
+        }
+
+        let skill_dir = self.confined_skill_dir(name)?;
+        match ConfinedRoot::open(&skill_dir) {
+            Ok(confined) => Ok(Some(confined)),
+            Err(FsSafeError::NotFound { .. }) => Ok(None),
+            Err(FsSafeError::SymlinkBlocked { .. }) => Err(SessionOpsError::SecurityPolicy(
+                format!("installed skill `{name}` directory is a forbidden symlink"),
+            )),
+            Err(FsSafeError::NotADirectory { .. }) => Err(SessionOpsError::SecurityPolicy(
+                format!("installed skill `{name}` path is not a directory"),
+            )),
+            Err(other) => Err(SessionOpsError::from(other)),
+        }
+    }
+
     fn confined_skill_dir(&self, name: &SkillName) -> Result<PathBuf, SessionOpsError> {
         let contained = self
             .boundary
@@ -781,9 +821,11 @@ fn validate_bundle_bounds_and_paths(
             max: u64::try_from(MAX_SKILL_BUNDLE_FILES).unwrap_or(u64::MAX),
         });
     }
+    let registry_key = name_key(SKILL_REGISTRY_FILENAME);
+    let mut collision_tracker = CaseCollisionTracker::new();
     let mut total_bytes: usize = 0;
     for (rel_path, content) in files {
-        let components = validate_relative_path(rel_path)?;
+        let components = collision_tracker.insert_path(rel_path)?;
         if components.is_empty() {
             return Err(SessionOpsError::InvalidInput(
                 "skill bundle contains empty relative path".to_owned(),
@@ -797,7 +839,11 @@ fn validate_bundle_bounds_and_paths(
             });
         }
         for comp in &components {
-            if is_windows_reserved_stem(comp) || comp == SKILL_REGISTRY_FILENAME {
+            if is_windows_reserved_stem(comp)
+                || is_reserved_metadata_component(comp)
+                || may_be_same_name(comp, SKILL_REGISTRY_FILENAME)
+                || name_key(comp) == registry_key
+            {
                 return Err(SessionOpsError::SecurityPolicy(format!(
                     "skill bundle path `{rel_path}` contains reserved component `{comp}`"
                 )));
@@ -874,6 +920,14 @@ fn remove_confined_tree(
         fs::remove_file(&contained.absolute)?;
     }
     Ok(())
+}
+
+fn path_entry_exists_nofollow(path: &Path) -> Result<bool, SessionOpsError> {
+    match fs::symlink_metadata(path) {
+        Ok(_) => Ok(true),
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(false),
+        Err(err) => Err(SessionOpsError::from(err)),
+    }
 }
 
 fn current_epoch_ms() -> i64 {

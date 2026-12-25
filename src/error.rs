@@ -212,11 +212,13 @@ const SECRET_HEADERS: &[&str] = &[
     "'x-api-key':",
 ];
 
-/// Scrub embedded credentials, authorization headers, signed URL parameters, and well-known token
-/// prefixes from error text, and clamp output length to [`MAX_ERROR_DIAGNOSTIC_BYTES`].
+/// Scrub embedded credentials, PEM blocks, authorization headers, signed URL parameters, and
+/// well-known token prefixes from error text, and clamp output length to
+/// [`MAX_ERROR_DIAGNOSTIC_BYTES`].
 pub fn redact_diagnostic_text(raw: &str) -> String {
-    let mut output = String::with_capacity(raw.len().min(MAX_ERROR_DIAGNOSTIC_BYTES));
-    for (line_idx, line) in raw.lines().enumerate() {
+    let pem_scrubbed = redact_pem_blocks(raw);
+    let mut output = String::with_capacity(pem_scrubbed.len().min(MAX_ERROR_DIAGNOSTIC_BYTES));
+    for (line_idx, line) in pem_scrubbed.lines().enumerate() {
         if line_idx > 0 {
             output.push('\n');
         }
@@ -227,6 +229,40 @@ pub fn redact_diagnostic_text(raw: &str) -> String {
         }
     }
     truncate_utf8_bytes(&output, MAX_ERROR_DIAGNOSTIC_BYTES)
+}
+
+fn redact_pem_blocks(raw: &str) -> String {
+    const BEGIN_MARKER: &str = "-----BEGIN ";
+    const END_MARKER: &str = "-----END ";
+    if !raw.contains(BEGIN_MARKER) {
+        return raw.to_owned();
+    }
+    let mut out = String::with_capacity(raw.len());
+    let mut cursor = raw;
+    while let Some(begin_pos) = cursor.find(BEGIN_MARKER) {
+        let Some((prefix, from_begin)) = cursor.split_at_checked(begin_pos) else {
+            break;
+        };
+        out.push_str(prefix);
+        let Some(end_pos) = from_begin.find(END_MARKER) else {
+            out.push_str(REDACTED_SECRET_PLACEHOLDER);
+            return out;
+        };
+        let Some((_, from_end)) = from_begin.split_at_checked(end_pos) else {
+            break;
+        };
+        let tail_end = from_end
+            .find('\n')
+            .map_or(from_end.len(), |nl| nl.saturating_add(1));
+        let block_len = end_pos.saturating_add(tail_end);
+        let Some((_, remainder)) = from_begin.split_at_checked(block_len) else {
+            break;
+        };
+        out.push_str(REDACTED_SECRET_PLACEHOLDER);
+        cursor = remainder;
+    }
+    out.push_str(cursor);
+    out
 }
 
 fn redact_line_secrets(line: &str) -> String {

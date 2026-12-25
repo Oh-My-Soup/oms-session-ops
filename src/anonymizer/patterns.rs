@@ -3,6 +3,8 @@
 
 use std::net::{Ipv4Addr, Ipv6Addr};
 
+use crate::{anonymizer::AnonymizerConfig, importers::parse_iso8601_utc_ms};
+
 /// Generic path segments kept verbatim because they carry no project-identifying information.
 const GENERIC_PATH_SEGMENTS: &[&str] = &[
     "src", "lib", "bin", "test", "tests", "spec", "docs", "doc", "crates", "packages", "scripts",
@@ -62,6 +64,7 @@ pub(crate) enum HeaderWordMatch<'a> {
         value: &'a str,
         is_cookie: bool,
         opening_quote: Option<char>,
+        value_quote_closed: bool,
     },
     /// Standalone or leading-quoted `Bearer` / `Basic` auth scheme keyword.
     AuthScheme { opening_quote: Option<char> },
@@ -151,6 +154,36 @@ pub(crate) fn peel_outer_quotes(val: &str) -> (&str, &str, &str) {
     ("", val, "")
 }
 
+pub(crate) fn is_sensitive_header_name(name: &str) -> bool {
+    let lower = name.to_ascii_lowercase();
+    SENSITIVE_HEADER_NAMES.contains(&lower.as_str())
+}
+
+pub(crate) fn leading_open_quote(word: &str) -> Option<char> {
+    let first = word.chars().next()?;
+    if !matches!(first, '"' | '\'') {
+        return None;
+    }
+    let after_first = word.get(first.len_utf8()..)?;
+    if word_closes_quote(after_first, first) {
+        None
+    } else {
+        Some(first)
+    }
+}
+
+fn value_starts_and_closes_quote(value: &str) -> bool {
+    let Some(first) = value.chars().next() else {
+        return false;
+    };
+    if !matches!(first, '"' | '\'') {
+        return false;
+    }
+    value
+        .get(first.len_utf8()..)
+        .is_some_and(|after_first| word_closes_quote(after_first, first))
+}
+
 pub(crate) fn detect_header_word(word: &str) -> Option<HeaderWordMatch<'_>> {
     let lead_bytes: usize = word
         .chars()
@@ -169,44 +202,58 @@ pub(crate) fn detect_header_word(word: &str) -> Option<HeaderWordMatch<'_>> {
         });
     }
 
-    // Check JSON-style quoted header key ending with `":` or `':`, e.g. `"Authorization":` or
-    // `"Cookie":`, where the quote around the key is already closed.
-    if let Some(quote) = opening_quote {
-        let close_colon = if quote == '"' { "\":" } else { "':" };
-        if let Some(key_name) = after_lead.strip_suffix(close_colon) {
-            let lower = key_name.to_ascii_lowercase();
-            if SENSITIVE_HEADER_NAMES.contains(&lower.as_str()) {
-                return Some(HeaderWordMatch::StandaloneHeader {
-                    is_cookie: matches!(lower.as_str(), "cookie" | "set-cookie"),
-                    opening_quote: None,
-                });
-            }
-        }
-    }
-
-    // Check standard header token (`Authorization:`, `"Cookie:`, `X-Api-Key:secret`, etc.).
+    // Check standard and JSON-quoted headers (`Authorization:`, `"Cookie:`, `X-Api-Key:secret`,
+    // `"Authorization":`, `{"X-Api-Key":"rawkey999"}`, `{"Authorization":"Bearer ..."}`, etc.).
     let colon_pos = after_lead.find(':')?;
-    let (header_name, colon_and_rest) = after_lead.split_at_checked(colon_pos)?;
+    let (raw_header_name, colon_and_rest) = after_lead.split_at_checked(colon_pos)?;
+    let (header_name, key_quote_closed) = match opening_quote {
+        Some(quote) if raw_header_name.ends_with(quote) => {
+            (raw_header_name.strip_suffix(quote)?, true)
+        }
+        _ => (raw_header_name, false),
+    };
     let lower_header = header_name.to_ascii_lowercase();
-    if !SENSITIVE_HEADER_NAMES.contains(&lower_header.as_str()) {
+    let rest_after_colon = colon_and_rest.strip_prefix(':')?;
+    let is_sensitive_header = SENSITIVE_HEADER_NAMES.contains(&lower_header.as_str());
+    let is_json_secret_key = key_quote_closed
+        && !lower_header.ends_with("_tokens")
+        && is_secret_assignment_key(header_name)
+        && (rest_after_colon.is_empty()
+            || rest_after_colon.starts_with('"')
+            || rest_after_colon.starts_with('\''));
+    if !is_sensitive_header && !is_json_secret_key {
         return None;
     }
+
     let is_cookie = matches!(lower_header.as_str(), "cookie" | "set-cookie");
-    let rest_after_colon = colon_and_rest.strip_prefix(':')?;
     if rest_after_colon.is_empty() {
         return Some(HeaderWordMatch::StandaloneHeader {
             is_cookie,
-            opening_quote,
+            opening_quote: if key_quote_closed {
+                None
+            } else {
+                opening_quote
+            },
         });
     }
 
     let prefix_len = lead_bytes.saturating_add(colon_pos).saturating_add(1);
     let (prefix, value) = word.split_at_checked(prefix_len)?;
+    let (value_opening_quote, value_quote_closed) = if key_quote_closed {
+        (
+            leading_open_quote(value),
+            value_starts_and_closes_quote(value),
+        )
+    } else {
+        let closed = opening_quote.is_some_and(|quote| word_closes_quote(value, quote));
+        (if closed { None } else { opening_quote }, closed)
+    };
     Some(HeaderWordMatch::InlineHeader {
         prefix,
         value,
         is_cookie,
-        opening_quote,
+        opening_quote: value_opening_quote,
+        value_quote_closed,
     })
 }
 
@@ -240,6 +287,16 @@ pub(crate) fn is_secret_token(core: &str) -> bool {
             .any(|prefix| core.starts_with(prefix))
 }
 
+pub(crate) fn contains_embedded_secret_prefix(text: &str) -> bool {
+    UNAMBIGUOUS_SECRET_PREFIXES
+        .iter()
+        .chain(["AIza", "AKIA", "ASIA"].iter())
+        .any(|prefix| {
+            text.find(prefix)
+                .is_some_and(|pos| text.len().saturating_sub(pos) >= prefix.len().saturating_add(3))
+        })
+}
+
 pub(crate) fn is_assignment_key(key: &str) -> bool {
     if key.is_empty() || key.len() > 128 {
         return false;
@@ -264,6 +321,7 @@ pub(crate) fn is_secret_assignment_key(key: &str) -> bool {
         || lower.contains("secret")
         || lower.contains("password")
         || lower.contains("passwd")
+        || lower.contains("passphrase")
         || lower.contains("api_key")
         || lower.contains("apikey")
         || lower.contains("api-key")
@@ -274,8 +332,14 @@ pub(crate) fn is_secret_assignment_key(key: &str) -> bool {
         || lower.contains("x-amz-security-token")
         || lower.contains("private_key")
         || lower.contains("private-key")
+        || lower.contains("privatekey")
         || lower.contains("access_key")
         || lower.contains("access-key")
+        || lower.contains("accesskey")
+        || lower.contains("signing_key")
+        || lower.contains("signing-key")
+        || lower.contains("encryption_key")
+        || lower.contains("encryption-key")
         || lower.contains("cookie")
         || lower.contains("authorization")
         || lower.contains("bearer")
@@ -514,4 +578,180 @@ fn is_domain_hostname(host: &str, min_labels: usize) -> bool {
                 .bytes()
                 .all(|byte| byte.is_ascii_alphanumeric() || byte == b'-')
     })
+}
+
+pub(crate) fn is_safe_metadata_string(key: &str, text: &str, config: &AnonymizerConfig) -> bool {
+    if text.is_empty() || text.len() > 128 {
+        return false;
+    }
+    // Numeric and boolean metadata keys must never pass arbitrary strings through verbatim.
+    if matches!(
+        key,
+        "timestamp_ms"
+            | "isError"
+            | "is_error"
+            | "isMeta"
+            | "isSidechain"
+            | "exitCode"
+            | "exit_code"
+            | "input_tokens"
+            | "output_tokens"
+            | "cache_read_input_tokens"
+            | "cache_creation_input_tokens"
+            | "total_tokens"
+            | "duration_ms"
+            | "step_index"
+    ) {
+        return false;
+    }
+    if matches!(key, "timestamp" | "created_at" | "updated_at") {
+        let is_numeric_ts = text.len() <= 20 && text.bytes().all(|byte| byte.is_ascii_digit());
+        return is_numeric_ts || parse_iso8601_utc_ms(text).is_some();
+    }
+
+    // Refuse all PII, credentials, URLs, emails, IPs, hostnames, paths, and configured literals.
+    if text.contains('@')
+        || text.contains("://")
+        || text.contains("..")
+        || looks_like_url(text)
+        || looks_like_filesystem_path(text)
+        || looks_like_email(text)
+        || split_user_at_host(text).is_some()
+        || split_ip_token(text).is_some()
+        || is_secret_token(text)
+        || contains_embedded_secret_prefix(text)
+        || looks_like_domain_or_host(text)
+        || matches_configured_pii(text, config)
+    {
+        return false;
+    }
+
+    if key == "model" {
+        return is_safe_model_identifier(text);
+    }
+    if key == "mime_type" {
+        return is_safe_mime_type(text);
+    }
+
+    // Strict identifier alphabet for all other string metadata keys (no `/`, `:`, or `@`).
+    text.bytes()
+        .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_' | b'.' | b'+'))
+}
+
+fn is_safe_mime_type(text: &str) -> bool {
+    let Some((top, sub)) = text.split_once('/') else {
+        return false;
+    };
+    if sub.is_empty() || sub.len() > 64 || sub.contains('/') {
+        return false;
+    }
+    let valid_top = matches!(
+        top.to_ascii_lowercase().as_str(),
+        "text"
+            | "image"
+            | "audio"
+            | "video"
+            | "application"
+            | "font"
+            | "multipart"
+            | "message"
+            | "model"
+    );
+    valid_top
+        && !is_secret_token(sub)
+        && !looks_like_domain_or_host(sub)
+        && sub
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_' | b'.' | b'+'))
+}
+
+fn is_safe_model_identifier(text: &str) -> bool {
+    if text.starts_with('/')
+        || text.ends_with('/')
+        || text.starts_with(':')
+        || text.ends_with(':')
+        || text.matches('/').count() > 1
+        || text.matches(':').count() > 1
+    {
+        return false;
+    }
+    if !text.bytes().all(|byte| {
+        byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_' | b'.' | b'+' | b'/' | b':')
+    }) {
+        return false;
+    }
+    if let Some((left, right)) = text.split_once(':') {
+        // Refuse `host:port` patterns where right side is pure digits and left side has a dot.
+        if left.contains('.') && right.bytes().all(|byte| byte.is_ascii_digit()) {
+            return false;
+        }
+        if is_secret_token(left)
+            || is_secret_token(right)
+            || split_ip_token(left).is_some()
+            || split_ip_token(right).is_some()
+            || looks_like_domain_or_host(left)
+        {
+            return false;
+        }
+    }
+    if let Some((provider, model)) = text.split_once('/') {
+        if provider.is_empty()
+            || model.is_empty()
+            || is_secret_token(provider)
+            || is_secret_token(model)
+            || split_ip_token(provider).is_some()
+            || split_ip_token(model).is_some()
+            || looks_like_domain_or_host(provider)
+            || looks_like_domain_or_host(model)
+        {
+            return false;
+        }
+    }
+    true
+}
+
+fn matches_configured_pii(text: &str, config: &AnonymizerConfig) -> bool {
+    let lower_text = text.to_ascii_lowercase();
+    config
+        .known_usernames
+        .iter()
+        .chain(config.known_hostnames.iter())
+        .chain(config.known_repos.iter())
+        .any(|item| {
+            if item.is_empty() {
+                return false;
+            }
+            let lower_item = item.to_ascii_lowercase();
+            lower_text == lower_item || contains_bounded_identifier_match(&lower_text, &lower_item)
+        })
+}
+
+fn contains_bounded_identifier_match(haystack: &str, needle: &str) -> bool {
+    let mut search_start: usize = 0;
+    while let Some(slice) = haystack.get(search_start..) {
+        let Some(rel_pos) = slice.find(needle) else {
+            return false;
+        };
+        let abs_start = search_start.saturating_add(rel_pos);
+        let abs_end = abs_start.saturating_add(needle.len());
+        let left_ok = abs_start == 0
+            || haystack
+                .as_bytes()
+                .get(abs_start.saturating_sub(1))
+                .is_some_and(|byte| !byte.is_ascii_alphanumeric());
+        let right_ok = abs_end >= haystack.len()
+            || haystack
+                .as_bytes()
+                .get(abs_end)
+                .is_some_and(|byte| !byte.is_ascii_alphanumeric());
+        if left_ok && right_ok {
+            return true;
+        }
+        let next_step = haystack
+            .get(abs_start..)
+            .and_then(|tail| tail.chars().next())
+            .map_or(1, char::len_utf8);
+        search_start = abs_start.saturating_add(next_step);
+    }
+    false
 }

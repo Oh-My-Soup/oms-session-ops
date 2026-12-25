@@ -21,7 +21,6 @@ use semver::Version;
 use serde::{Deserialize, Serialize};
 use url::Url;
 
-use crate::error::SessionOpsError;
 pub use crate::updater::{
     http::{
         GITHUB_ASSET_ALLOWED_ORIGINS, MAX_REDIRECT_HOPS, ReleaseTransport, ReqwestReleaseTransport,
@@ -33,6 +32,7 @@ pub use crate::updater::{
         InstallOwnership, OwnershipProbeContext, delegation_plan, detect_install_ownership,
     },
 };
+use crate::{error::SessionOpsError, importers::reject_symlink_ancestors};
 
 /// Default maximum GitHub release manifest JSON size (2 MiB, `CS-37`).
 pub const DEFAULT_MAX_MANIFEST_BYTES: usize = 2 * 1024 * 1024;
@@ -387,8 +387,8 @@ pub fn verify_downloaded_binary(
 
 /// Verify `binary_bytes` and atomically replace `target_path` without following symlinks.
 ///
-/// Any size mismatch, SHA-256 mismatch, symlink at `target_path` or its parent, or write failure
-/// leaves the original executable completely untouched.
+/// Any size mismatch, SHA-256 mismatch, symlink at `target_path` or any ancestor directory above
+/// it, or write failure leaves the original executable completely untouched.
 pub fn apply_verified_binary_update(
     target_path: &Path,
     binary_bytes: &[u8],
@@ -409,16 +409,8 @@ pub fn apply_verified_binary_update(
         SessionOpsError::InvalidInput("target executable path has no file name".to_owned())
     })?;
 
-    if parent.is_symlink() {
-        return Err(SessionOpsError::SecurityPolicy(
-            "refusing to update binary inside a symlinked parent directory".to_owned(),
-        ));
-    }
-    if target_path.is_symlink() {
-        return Err(SessionOpsError::SecurityPolicy(
-            "refusing to replace a symlinked target executable".to_owned(),
-        ));
-    }
+    reject_symlink_ancestors(parent, false, "update binary")?;
+    reject_unsafe_update_target(target_path)?;
 
     let seq = TEMP_BINARY_SEQ.fetch_add(1, Ordering::Relaxed);
     let mut temp_name = std::ffi::OsString::from(".oms-update-");
@@ -432,11 +424,11 @@ pub fn apply_verified_binary_update(
         return Err(err);
     }
 
-    if target_path.is_symlink() {
+    if let Err(err) = reject_symlink_ancestors(parent, false, "update binary")
+        .and_then(|()| reject_unsafe_update_target(target_path))
+    {
         drop(fs::remove_file(&temp_path));
-        return Err(SessionOpsError::SecurityPolicy(
-            "target executable became a symlink before atomic rename".to_owned(),
-        ));
+        return Err(err);
     }
     if let Err(err) = rename(&temp_path, target_path) {
         drop(fs::remove_file(&temp_path));
@@ -449,6 +441,26 @@ pub fn apply_verified_binary_update(
         bytes_written: expected_size,
         verified_digest,
     })
+}
+
+fn reject_unsafe_update_target(target_path: &Path) -> Result<(), SessionOpsError> {
+    match fs::symlink_metadata(target_path) {
+        Ok(meta) => {
+            if meta.file_type().is_symlink() {
+                return Err(SessionOpsError::SecurityPolicy(
+                    "refusing to replace a symlinked target executable".to_owned(),
+                ));
+            }
+            if meta.file_type().is_dir() {
+                return Err(SessionOpsError::SecurityPolicy(
+                    "refusing to replace a directory as target executable".to_owned(),
+                ));
+            }
+            Ok(())
+        }
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(err) => Err(SessionOpsError::from(err)),
+    }
 }
 
 /// Orchestrator combining ownership detection, redirect-enforced GitHub Release checks, SHA-256

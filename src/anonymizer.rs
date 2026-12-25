@@ -13,14 +13,17 @@ pub use crate::anonymizer::scrub::{AnonymizeStats, PseudonymCategory, PseudonymS
 use crate::{
     anonymizer::{
         patterns::{
-            is_secret_token, looks_like_domain_or_host, looks_like_email,
-            looks_like_filesystem_path, looks_like_url, split_ip_token, split_user_at_host,
+            is_safe_metadata_string, is_secret_assignment_key, is_secret_token,
+            is_sensitive_header_name, looks_like_domain_or_host, looks_like_email,
+            looks_like_filesystem_path, looks_like_url, split_ip_token,
         },
         scrub::PseudonymTable,
     },
     error::SessionOpsError,
-    importers::parse_iso8601_utc_ms,
-    types::{ImportedMessage, ImportedSession, MessageContentBlock, SecretSalt, SubagentTrace},
+    types::{
+        ImportedBranch, ImportedBranchId, ImportedMessage, ImportedMessageId, ImportedSession,
+        ImportedSessionId, MessageContentBlock, SecretSalt, SubagentTrace,
+    },
 };
 
 /// Advisory banner shown wherever anonymized session exports are generated.
@@ -209,6 +212,7 @@ impl SessionAnonymizer {
 
     /// Anonymize a normalized [`ImportedSession`] end-to-end (metadata, messages, tools, traces).
     pub fn anonymize_session(&mut self, session: &ImportedSession) -> ImportedSession {
+        let anonymized_id = self.anonymize_session_id(&session.id);
         let anonymized_cwd = session.cwd.as_deref().map(|cwd| self.anonymize_path(cwd));
         let anonymized_title = session
             .title
@@ -219,6 +223,12 @@ impl SessionAnonymizer {
             .iter()
             .map(|message| self.anonymize_message(message))
             .collect();
+        let anonymized_branches = session
+            .branches
+            .iter()
+            .map(|branch| self.anonymize_branch(branch))
+            .collect();
+        let anonymized_active_branch = self.anonymize_branch_id(&session.active_branch_id);
         let anonymized_traces = session
             .subagent_traces
             .iter()
@@ -231,7 +241,7 @@ impl SessionAnonymizer {
             .collect();
 
         ImportedSession {
-            id: session.id.clone(),
+            id: anonymized_id,
             source: session.source,
             title: anonymized_title,
             cwd: anonymized_cwd,
@@ -242,8 +252,8 @@ impl SessionAnonymizer {
                 .as_deref()
                 .map(|parent| self.table.pseudonym(PseudonymCategory::Placeholder, parent)),
             messages: anonymized_messages,
-            branches: session.branches.clone(),
-            active_branch_id: session.active_branch_id.clone(),
+            branches: anonymized_branches,
+            active_branch_id: anonymized_active_branch,
             subagent_traces: anonymized_traces,
             warnings: anonymized_warnings,
         }
@@ -302,6 +312,20 @@ impl SessionAnonymizer {
     }
 
     fn anonymize_message(&mut self, message: &ImportedMessage) -> ImportedMessage {
+        let id = self.anonymize_message_id(&message.id);
+        let parent_id = message
+            .parent_id
+            .as_ref()
+            .map(|parent| self.anonymize_message_id(parent));
+        let branch_id = self.anonymize_branch_id(&message.branch_id);
+        let model = message
+            .model
+            .as_deref()
+            .map(|model_val| self.anonymize_metadata_string("model", model_val));
+        let stop_reason = message
+            .stop_reason
+            .as_deref()
+            .map(|reason| self.anonymize_metadata_string("stop_reason", reason));
         let blocks = message
             .blocks
             .iter()
@@ -312,13 +336,13 @@ impl SessionAnonymizer {
             .as_deref()
             .map(|err| self.anonymize_text(err));
         ImportedMessage {
-            id: message.id.clone(),
-            parent_id: message.parent_id.clone(),
-            branch_id: message.branch_id.clone(),
+            id,
+            parent_id,
+            branch_id,
             role: message.role,
             timestamp_ms: message.timestamp_ms,
-            model: message.model.clone(),
-            stop_reason: message.stop_reason.clone(),
+            model,
+            stop_reason,
             blocks,
             usage: message.usage,
             is_meta: message.is_meta,
@@ -339,7 +363,7 @@ impl SessionAnonymizer {
                 name,
                 arguments,
             } => MessageContentBlock::ToolUse {
-                call_id: call_id.clone(),
+                call_id: self.anonymize_metadata_string("call_id", call_id),
                 name: anonymize_tool_name(name, &mut self.table),
                 arguments: self.anonymize_tool_arguments(arguments),
             },
@@ -349,7 +373,7 @@ impl SessionAnonymizer {
                 output,
                 is_error,
             } => MessageContentBlock::ToolResult {
-                call_id: call_id.clone(),
+                call_id: self.anonymize_metadata_string("call_id", call_id),
                 tool_name: anonymize_tool_name(tool_name, &mut self.table),
                 output: self.anonymize_text(output),
                 is_error: *is_error,
@@ -359,7 +383,7 @@ impl SessionAnonymizer {
                 description,
                 byte_len,
             } => MessageContentBlock::Attachment {
-                mime_type: mime_type.clone(),
+                mime_type: self.anonymize_metadata_string("mime_type", mime_type),
                 description: description.as_deref().map(|desc| self.anonymize_text(desc)),
                 byte_len: *byte_len,
             },
@@ -368,14 +392,17 @@ impl SessionAnonymizer {
 
     fn anonymize_subagent_trace(&mut self, trace: &SubagentTrace) -> SubagentTrace {
         SubagentTrace {
-            trace_id: trace.trace_id.clone(),
+            trace_id: self.anonymize_metadata_string("id", &trace.trace_id),
             agent_name: self
                 .table
                 .pseudonym(PseudonymCategory::Placeholder, &trace.agent_name),
-            parent_message_id: trace.parent_message_id.clone(),
+            parent_message_id: trace
+                .parent_message_id
+                .as_ref()
+                .map(|parent| self.anonymize_message_id(parent)),
             started_at_ms: trace.started_at_ms,
             finished_at_ms: trace.finished_at_ms,
-            status: trace.status.clone(),
+            status: self.anonymize_metadata_string("status", &trace.status),
             summary: trace.summary.as_deref().map(|sum| self.anonymize_text(sum)),
             messages: trace
                 .messages
@@ -385,41 +412,119 @@ impl SessionAnonymizer {
         }
     }
 
+    fn anonymize_branch(&mut self, branch: &ImportedBranch) -> ImportedBranch {
+        ImportedBranch {
+            id: self.anonymize_branch_id(&branch.id),
+            name: self.anonymize_metadata_string("branch_id", &branch.name),
+            fork_from_message_id: branch
+                .fork_from_message_id
+                .as_ref()
+                .map(|id| self.anonymize_message_id(id)),
+            head_message_id: branch
+                .head_message_id
+                .as_ref()
+                .map(|id| self.anonymize_message_id(id)),
+            message_count: branch.message_count,
+        }
+    }
+
+    fn anonymize_metadata_string(&mut self, key: &str, text: &str) -> String {
+        if is_safe_metadata_string(key, text, &self.config) {
+            text.to_owned()
+        } else {
+            self.scrub_unsafe_metadata_string(text)
+        }
+    }
+
+    fn anonymize_session_id(&mut self, id: &ImportedSessionId) -> ImportedSessionId {
+        let raw = id.as_str();
+        if is_safe_metadata_string("session_id", raw, &self.config) {
+            return id.clone();
+        }
+        let scrubbed = self.scrub_unsafe_metadata_string(raw);
+        ImportedSessionId::new(scrubbed).unwrap_or_else(|_| {
+            ImportedSessionId::from_safe_pseudonym(
+                self.table.pseudonym(PseudonymCategory::Placeholder, raw),
+            )
+        })
+    }
+
+    fn anonymize_branch_id(&mut self, id: &ImportedBranchId) -> ImportedBranchId {
+        let raw = id.as_str();
+        if is_safe_metadata_string("branch_id", raw, &self.config) {
+            return id.clone();
+        }
+        let scrubbed = self.scrub_unsafe_metadata_string(raw);
+        ImportedBranchId::new(scrubbed).unwrap_or_else(|_| {
+            ImportedBranchId::from_safe_pseudonym(
+                self.table.pseudonym(PseudonymCategory::Placeholder, raw),
+            )
+        })
+    }
+
+    fn anonymize_message_id(&mut self, id: &ImportedMessageId) -> ImportedMessageId {
+        let raw = id.as_str();
+        if is_safe_metadata_string("id", raw, &self.config) {
+            return id.clone();
+        }
+        let scrubbed = self.scrub_unsafe_metadata_string(raw);
+        ImportedMessageId::new(scrubbed).unwrap_or_else(|_| {
+            ImportedMessageId::from_safe_pseudonym(
+                self.table.pseudonym(PseudonymCategory::Placeholder, raw),
+            )
+        })
+    }
+
     fn anonymize_tool_arguments(&mut self, args: &Value) -> Value {
         match args {
             Value::Object(map) => {
+                let sensitive_pair_value = ["name", "header", "key"].iter().any(|name_key| {
+                    map.get(*name_key)
+                        .and_then(Value::as_str)
+                        .is_some_and(|declared| {
+                            is_secret_assignment_key(declared) || is_sensitive_header_name(declared)
+                        })
+                });
                 let mut out = Map::new();
                 for (key, val) in map {
-                    let scrubbed_val = match key.as_str() {
-                        "path" | "file_path" | "cwd" | "dir" | "directory" | "target" => {
-                            if let Some(raw_path) = val.as_str() {
-                                Value::String(self.anonymize_path(raw_path))
-                            } else {
-                                self.anonymize_tool_arguments(val)
+                    let lower_key = key.to_ascii_lowercase();
+                    let is_secret_key = is_secret_assignment_key(key)
+                        || is_sensitive_header_name(key)
+                        || (sensitive_pair_value && matches!(lower_key.as_str(), "value" | "val"));
+                    let scrubbed_val = if is_secret_key {
+                        self.anonymize_secret_value(val)
+                    } else {
+                        match lower_key.as_str() {
+                            "path" | "file_path" | "cwd" | "dir" | "directory" | "target" => {
+                                if let Some(raw_path) = val.as_str() {
+                                    Value::String(self.anonymize_path(raw_path))
+                                } else {
+                                    self.anonymize_tool_arguments(val)
+                                }
                             }
-                        }
-                        "command" | "cmd" => {
-                            if let Some(cmd) = val.as_str() {
-                                Value::String(self.anonymize_shell_command(cmd))
-                            } else {
-                                self.anonymize_tool_arguments(val)
+                            "command" | "cmd" => {
+                                if let Some(cmd) = val.as_str() {
+                                    Value::String(self.anonymize_shell_command(cmd))
+                                } else {
+                                    self.anonymize_tool_arguments(val)
+                                }
                             }
-                        }
-                        "url" | "uri" | "href" => {
-                            if let Some(raw_url) = val.as_str() {
-                                Value::String(self.table.scrub_url(raw_url))
-                            } else {
-                                self.anonymize_tool_arguments(val)
+                            "url" | "uri" | "href" => {
+                                if let Some(raw_url) = val.as_str() {
+                                    Value::String(self.table.scrub_url(raw_url))
+                                } else {
+                                    self.anonymize_tool_arguments(val)
+                                }
                             }
-                        }
-                        "limit" | "offset" | "timeout" | "start_line" | "end_line" => {
-                            if val.is_number() || val.is_null() {
-                                val.clone()
-                            } else {
-                                self.anonymize_tool_arguments(val)
+                            "limit" | "offset" | "timeout" | "start_line" | "end_line" => {
+                                if val.is_number() || val.is_null() {
+                                    val.clone()
+                                } else {
+                                    self.anonymize_tool_arguments(val)
+                                }
                             }
+                            _ => self.anonymize_tool_arguments(val),
                         }
-                        _ => self.anonymize_tool_arguments(val),
                     };
                     out.insert(key.clone(), scrubbed_val);
                 }
@@ -439,6 +544,40 @@ impl SessionAnonymizer {
                 }
             }
             Value::Null | Value::Bool(_) | Value::Number(_) => args.clone(),
+        }
+    }
+
+    fn anonymize_secret_value(&mut self, value: &Value) -> Value {
+        match value {
+            Value::String(raw) => {
+                if raw.is_empty() {
+                    Value::String(String::new())
+                } else {
+                    self.table.stats.credentials_scrubbed =
+                        self.table.stats.credentials_scrubbed.saturating_add(1);
+                    Value::String(self.table.pseudonym(PseudonymCategory::Secret, raw))
+                }
+            }
+            Value::Number(num) => {
+                self.table.stats.credentials_scrubbed =
+                    self.table.stats.credentials_scrubbed.saturating_add(1);
+                let raw = num.to_string();
+                Value::String(self.table.pseudonym(PseudonymCategory::Secret, &raw))
+            }
+            Value::Array(items) => Value::Array(
+                items
+                    .iter()
+                    .map(|item| self.anonymize_secret_value(item))
+                    .collect(),
+            ),
+            Value::Object(map) => {
+                let mut out = Map::new();
+                for (nested_key, nested_val) in map {
+                    out.insert(nested_key.clone(), self.anonymize_secret_value(nested_val));
+                }
+                Value::Object(out)
+            }
+            Value::Null | Value::Bool(_) => value.clone(),
         }
     }
 
@@ -643,107 +782,6 @@ fn classify_field_rule(key: &str) -> FieldRule {
         "message" | "payload" | "usage" | "blocks" | "tool_calls" => FieldRule::Struct,
         _ => FieldRule::UnknownOpaque,
     }
-}
-
-fn is_safe_metadata_string(key: &str, text: &str, config: &AnonymizerConfig) -> bool {
-    if text.is_empty() || text.len() > 128 {
-        return false;
-    }
-    // Numeric and boolean metadata keys must never pass arbitrary strings through verbatim.
-    if matches!(
-        key,
-        "timestamp_ms"
-            | "isError"
-            | "is_error"
-            | "isMeta"
-            | "isSidechain"
-            | "exitCode"
-            | "exit_code"
-            | "input_tokens"
-            | "output_tokens"
-            | "cache_read_input_tokens"
-            | "cache_creation_input_tokens"
-            | "total_tokens"
-            | "duration_ms"
-            | "step_index"
-    ) {
-        return false;
-    }
-    if matches!(key, "timestamp" | "created_at" | "updated_at") {
-        let is_numeric_ts = text.len() <= 20 && text.bytes().all(|byte| byte.is_ascii_digit());
-        return is_numeric_ts || parse_iso8601_utc_ms(text).is_some();
-    }
-
-    // Refuse all PII, credentials, URLs, emails, IPs, hostnames, paths, and configured literals.
-    if text.contains('@')
-        || text.contains("://")
-        || text.contains("..")
-        || looks_like_url(text)
-        || looks_like_filesystem_path(text)
-        || looks_like_email(text)
-        || split_user_at_host(text).is_some()
-        || split_ip_token(text).is_some()
-        || is_secret_token(text)
-        || looks_like_domain_or_host(text)
-        || matches_configured_pii(text, config)
-    {
-        return false;
-    }
-
-    if key == "model" {
-        return is_safe_model_identifier(text);
-    }
-
-    // Strict identifier alphabet for all other string metadata keys (no `/`, `:`, or `@`).
-    text.bytes()
-        .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_' | b'.' | b'+'))
-}
-
-fn is_safe_model_identifier(text: &str) -> bool {
-    if text.starts_with('/')
-        || text.ends_with('/')
-        || text.starts_with(':')
-        || text.ends_with(':')
-        || text.matches('/').count() > 1
-        || text.matches(':').count() > 1
-    {
-        return false;
-    }
-    if !text.bytes().all(|byte| {
-        byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_' | b'.' | b'+' | b'/' | b':')
-    }) {
-        return false;
-    }
-    if let Some((left, right)) = text.split_once(':') {
-        // Refuse `host:port` patterns where right side is pure digits and left side has a dot.
-        if left.contains('.') && right.bytes().all(|byte| byte.is_ascii_digit()) {
-            return false;
-        }
-        if is_secret_token(left) || is_secret_token(right) || looks_like_domain_or_host(left) {
-            return false;
-        }
-    }
-    if let Some((provider, model)) = text.split_once('/') {
-        if provider.is_empty()
-            || model.is_empty()
-            || is_secret_token(provider)
-            || is_secret_token(model)
-            || looks_like_domain_or_host(provider)
-            || looks_like_domain_or_host(model)
-        {
-            return false;
-        }
-    }
-    true
-}
-
-fn matches_configured_pii(text: &str, config: &AnonymizerConfig) -> bool {
-    config
-        .known_usernames
-        .iter()
-        .chain(config.known_hostnames.iter())
-        .chain(config.known_repos.iter())
-        .any(|item| !item.is_empty() && text.eq_ignore_ascii_case(item))
 }
 
 const BUILTIN_TOOL_NAMES: &[&str] = &[

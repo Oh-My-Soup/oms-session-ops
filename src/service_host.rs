@@ -27,7 +27,7 @@ pub use crate::service_host::{
     },
 };
 use crate::{
-    error::{REDACTED_SECRET_PLACEHOLDER, SessionOpsError},
+    error::{REDACTED_SECRET_PLACEHOLDER, SessionOpsError, redact_diagnostic_text},
     types::ServiceId,
 };
 
@@ -333,17 +333,22 @@ pub struct ServiceManifest {
 
 impl fmt::Debug for ServiceManifest {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-        let safe_env: BTreeMap<&str, &str> = self
+        let safe_env: BTreeMap<&str, String> = self
             .environment
             .iter()
             .map(|(key, val)| {
                 let display = if is_sensitive_env_key(key) {
-                    REDACTED_SECRET_PLACEHOLDER
+                    REDACTED_SECRET_PLACEHOLDER.to_owned()
                 } else {
-                    val.as_str()
+                    redact_diagnostic_text(val)
                 };
                 (key.as_str(), display)
             })
+            .collect();
+        let safe_args: Vec<String> = self
+            .arguments
+            .iter()
+            .map(|arg| redact_diagnostic_text(arg))
             .collect();
         formatter
             .debug_struct("ServiceManifest")
@@ -351,7 +356,7 @@ impl fmt::Debug for ServiceManifest {
             .field("profile", &self.profile)
             .field("user", &self.user)
             .field("executable", &self.executable)
-            .field("arguments", &self.arguments)
+            .field("arguments", &safe_args)
             .field("working_directory", &self.working_directory)
             .field("log_directory", &self.log_directory)
             .field("endpoint", &self.endpoint)
@@ -580,8 +585,19 @@ fn is_sensitive_env_key(key: &str) -> bool {
         || upper.contains("SECRET")
         || upper.contains("PASSWORD")
         || upper.contains("PASSWD")
+        || upper.contains("PASSPHRASE")
         || upper.contains("API_KEY")
+        || upper.contains("APIKEY")
+        || upper.contains("PRIVATE_KEY")
+        || upper.contains("ACCESS_KEY")
+        || upper.contains("SIGNING_KEY")
+        || upper.contains("ENCRYPTION_KEY")
+        || upper.contains("CREDENTIAL")
+        || upper.contains("COOKIE")
         || upper.contains("AUTH")
+        || upper.contains("SIGNATURE")
+        || upper.contains("BEARER")
+        || matches!(upper.as_str(), "KEY" | "JWT" | "SIG")
 }
 
 /// Escape text strictly for XML 1.0 element body text.

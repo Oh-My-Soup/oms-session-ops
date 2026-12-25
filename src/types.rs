@@ -80,6 +80,12 @@ macro_rules! define_typed_id {
             pub fn as_str(&self) -> &str {
                 &self.0
             }
+
+            /// Construct directly from an internally generated ASCII pseudonym (`[a-z0-9_]+`).
+            pub(crate) fn from_safe_pseudonym(value: String) -> Self {
+                debug_assert!(validate_bounded_id(&value, $field).is_ok());
+                Self(value)
+            }
         }
 
         impl AsRef<str> for $name {

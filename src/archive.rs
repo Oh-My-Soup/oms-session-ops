@@ -5,17 +5,19 @@
 //! [`TranscriptArchive::index_jsonl_file`] indexing, and executes sanitized FTS5 searches with
 //! snippet highlighting and project/date/role filters (`CS-34`, `CS-37`).
 
+mod files;
+
 use std::{
     io::{Read, Seek, SeekFrom},
     path::Path,
 };
 
 use oms_contracts::ContentDigest;
-use oms_platform_user::private;
 use rusqlite::{Connection, OptionalExtension, limits::Limit, params};
 use serde::{Deserialize, Serialize};
 
 use crate::{
+    archive::files::{enable_wal_bounded, prepare_private_sqlite_db, restrict_sqlite_sidecars},
     error::SessionOpsError,
     importers::{
         ImportLimits, ImportMetadataHint, import_session_from_str, open_regular_file_no_symlinks,
@@ -38,10 +40,9 @@ pub const MAX_SEARCH_TERMS: usize = 32;
 pub const MAX_HIGHLIGHT_MARKER_BYTES: usize = 32;
 
 const ARCHIVE_SCHEMA_DDL: &str = "
-PRAGMA journal_mode = WAL;
+PRAGMA busy_timeout = 5000;
 PRAGMA synchronous = NORMAL;
 PRAGMA foreign_keys = ON;
-PRAGMA busy_timeout = 5000;
 
 CREATE TABLE IF NOT EXISTS meta (
     key TEXT PRIMARY KEY,
@@ -224,29 +225,23 @@ impl std::fmt::Debug for TranscriptArchive {
 impl TranscriptArchive {
     /// Open or create a private `0600` SQLite FTS5 archive database at `db_path`.
     ///
-    /// Refuses symlinks at `db_path` and creates parent directories privately (`0700` on Unix,
-    /// owner-only ACL on Windows) via `oms-platform-user::private`.
+    /// Refuses symlinks and non-regular files at `db_path`, its ancestor directories, and SQLite
+    /// sidecars (`-wal`, `-shm`, `-journal`), creates missing database files atomically with
+    /// owner-only permissions without opening existing database descriptors, and restricts created
+    /// sidecars fail-closed (`CS-34`, `CS-49`).
     pub fn open(db_path: &Path) -> Result<Self, SessionOpsError> {
-        if let Some(parent) = db_path.parent() {
-            if !parent.as_os_str().is_empty() {
-                private::create_trusted_dir(parent)?;
-            }
-        }
-        // Pre-create with owner-only `0600` permissions before SQLite opens it, refusing symlinks.
-        let handle = private::open_or_create_file(db_path)?;
-        drop(handle);
-        private::restrict_existing(db_path)?;
+        prepare_private_sqlite_db(db_path)?;
 
         let conn = Connection::open(db_path)?;
-        configure_connection(&conn)?;
-        restrict_sqlite_sidecars(db_path);
+        configure_connection(&conn, true)?;
+        restrict_sqlite_sidecars(db_path)?;
         Ok(Self { conn })
     }
 
     /// Open an ephemeral in-memory FTS5 archive (useful for tests or transient indexing).
     pub fn open_in_memory() -> Result<Self, SessionOpsError> {
         let conn = Connection::open_in_memory()?;
-        configure_connection(&conn)?;
+        configure_connection(&conn, false)?;
         Ok(Self { conn })
     }
 
@@ -812,25 +807,15 @@ impl TranscriptArchive {
     }
 }
 
-fn configure_connection(conn: &Connection) -> Result<(), SessionOpsError> {
+fn configure_connection(conn: &Connection, enable_wal: bool) -> Result<(), SessionOpsError> {
     conn.set_limit(Limit::SQLITE_LIMIT_LENGTH, 16 * 1024 * 1024)?;
     conn.set_limit(Limit::SQLITE_LIMIT_SQL_LENGTH, 128 * 1024)?;
     conn.set_limit(Limit::SQLITE_LIMIT_VARIABLE_NUMBER, 999)?;
+    if enable_wal {
+        enable_wal_bounded(conn)?;
+    }
     conn.execute_batch(ARCHIVE_SCHEMA_DDL)?;
     Ok(())
-}
-
-fn restrict_sqlite_sidecars(db_path: &Path) {
-    let base = db_path.as_os_str();
-    for suffix in ["-wal", "-shm"] {
-        let mut sidecar = base.to_os_string();
-        sidecar.push(suffix);
-        let sidecar_path = Path::new(&sidecar);
-        if sidecar_path.exists() {
-            // Best-effort tightening for newly created WAL/SHM sidecar files.
-            drop(private::restrict_existing(sidecar_path));
-        }
-    }
 }
 
 /// Convert untrusted user search text into a safe FTS5 `MATCH` expression using quoted tokens and

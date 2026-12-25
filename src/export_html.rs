@@ -8,6 +8,7 @@ mod escape;
 mod viewer;
 
 use std::{
+    borrow::Cow,
     fmt::{Arguments, Write as _},
     path::Path,
 };
@@ -93,7 +94,8 @@ pub fn export_session_to_html(
         ExportThemeMode::Light => " data-theme=\"light\"",
     };
 
-    let payload_value = serde_json::to_value(session).map_err(|err| {
+    let export_session = filter_session_for_export(session, options);
+    let payload_value = serde_json::to_value(export_session.as_ref()).map_err(|err| {
         SessionOpsError::Parse(format!("failed to build HTML export JSON payload: {err}"))
     })?;
     let safe_json = escape_json_for_script_tag(&payload_value)?;
@@ -135,23 +137,23 @@ pub fn export_session_to_html(
     push_line(&mut html, format_args!("<body>"));
     push_line(&mut html, format_args!("  <main class=\"viewer-shell\">"));
 
-    render_header(&mut html, session, &title_html);
-    render_branch_switcher(&mut html, session);
+    render_header(&mut html, export_session.as_ref(), &title_html);
+    render_branch_switcher(&mut html, export_session.as_ref());
 
     push_line(
         &mut html,
         format_args!("    <section class=\"message-list\" aria-label=\"Session Transcript\">"),
     );
-    for message in &session.messages {
+    for message in &export_session.messages {
         render_message_card(&mut html, message, options.include_thinking);
         check_html_size_bound(html.len(), options.max_output_bytes)?;
     }
     push_line(&mut html, format_args!("    </section>"));
 
-    if options.include_subagent_traces && !session.subagent_traces.is_empty() {
+    if options.include_subagent_traces && !export_session.subagent_traces.is_empty() {
         render_subagent_timeline(
             &mut html,
-            &session.subagent_traces,
+            &export_session.subagent_traces,
             options.include_thinking,
         );
     }
@@ -185,6 +187,35 @@ pub fn write_session_html_file(
     let html = export_session_to_html(session, options)?;
     replace_public_file(output_path, html.as_bytes())?;
     Ok(html.len())
+}
+
+fn filter_session_for_export<'a>(
+    session: &'a ImportedSession,
+    options: &HtmlExportOptions,
+) -> Cow<'a, ImportedSession> {
+    if options.include_thinking && options.include_subagent_traces {
+        return Cow::Borrowed(session);
+    }
+    let mut filtered = session.clone();
+    if !options.include_thinking {
+        for message in &mut filtered.messages {
+            message
+                .blocks
+                .retain(|block| !matches!(block, MessageContentBlock::Thinking { .. }));
+        }
+    }
+    if !options.include_subagent_traces {
+        filtered.subagent_traces.clear();
+    } else if !options.include_thinking {
+        for trace in &mut filtered.subagent_traces {
+            for message in &mut trace.messages {
+                message
+                    .blocks
+                    .retain(|block| !matches!(block, MessageContentBlock::Thinking { .. }));
+            }
+        }
+    }
+    Cow::Owned(filtered)
 }
 
 fn push_line(buf: &mut String, args: Arguments<'_>) {
