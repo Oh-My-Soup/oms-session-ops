@@ -1,0 +1,557 @@
+//! SHA-256 verified GitHub Releases self-updater (`oms update`).
+//!
+//! Validates GitHub release manifests, enforces [`oms_contracts::RedirectPolicy`] (`DenyAll` or
+//! explicit GitHub asset host allowlist), verifies exact size and SHA-256 digest before atomic
+//! executable replacement, and detects `brew`/`mise`/`nix`/`bun`/`npm` ownership to delegate
+//! cleanly (`CS-34`, `CS-37`, `RFC-0001 B5`).
+
+mod http;
+mod ownership;
+
+use std::{
+    fs::{self, File},
+    io::Write,
+    path::{Path, PathBuf},
+    sync::atomic::{AtomicU64, Ordering},
+};
+
+use oms_contracts::{ContentDigest, RedirectPolicy};
+use oms_platform_user::{rename, sync_directory};
+use semver::Version;
+use serde::{Deserialize, Serialize};
+use url::Url;
+
+use crate::error::SessionOpsError;
+pub use crate::updater::{
+    http::{
+        GITHUB_ASSET_ALLOWED_ORIGINS, MAX_REDIRECT_HOPS, ReleaseTransport, ReqwestReleaseTransport,
+        TransportResponse, canonical_https_origin, fetch_with_redirect_policy,
+        github_asset_redirect_policy, validate_redirect_hop,
+    },
+    ownership::{
+        DEFAULT_HOMEBREW_FORMULA, DEFAULT_MISE_TOOL, DEFAULT_NIX_STORE_DIR, DelegatedUpdateCommand,
+        InstallOwnership, OwnershipProbeContext, delegation_plan, detect_install_ownership,
+    },
+};
+
+/// Default maximum GitHub release manifest JSON size (2 MiB, `CS-37`).
+pub const DEFAULT_MAX_MANIFEST_BYTES: usize = 2 * 1024 * 1024;
+/// Default maximum downloadable release binary size (256 MiB, `CS-37`).
+pub const DEFAULT_MAX_BINARY_BYTES: usize = 256 * 1024 * 1024;
+/// Default GitHub repository slug (`owner/repo`).
+pub const DEFAULT_GITHUB_REPO: &str = "Oh-My-Soup/oms-next";
+
+static TEMP_BINARY_SEQ: AtomicU64 = AtomicU64::new(1);
+
+/// Release channel targeted by `oms update`.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum UpdateChannel {
+    /// Published stable releases only (rejects prereleases and drafts).
+    #[default]
+    Stable,
+    /// Includes published GitHub prereleases (still rejects drafts and untrusted digests).
+    Canary,
+}
+
+/// Configuration for checking and verifying a GitHub release update.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ReleaseCheckConfig {
+    /// GitHub repository in `owner/repo` form.
+    pub repo: String,
+    /// Currently running semantic version.
+    pub current_version: Version,
+    /// Target release channel (`Stable` or `Canary`).
+    pub channel: UpdateChannel,
+    /// Exact release asset filename expected for this platform (e.g. `oms-linux-x64`).
+    pub expected_asset_name: String,
+    /// Redirect policy enforced during metadata fetch and asset download.
+    pub redirect_policy: RedirectPolicy,
+    /// Maximum accepted manifest response bytes (`CS-37`).
+    pub max_manifest_bytes: usize,
+    /// Maximum accepted binary asset bytes (`CS-37`).
+    pub max_binary_bytes: usize,
+}
+
+impl ReleaseCheckConfig {
+    /// Construct a fail-closed default configuration (`RedirectPolicy::DenyAll`).
+    pub fn new(current_version: Version, expected_asset_name: impl Into<String>) -> Self {
+        Self {
+            repo: DEFAULT_GITHUB_REPO.to_owned(),
+            current_version,
+            channel: UpdateChannel::Stable,
+            expected_asset_name: expected_asset_name.into(),
+            redirect_policy: RedirectPolicy::DenyAll,
+            max_manifest_bytes: DEFAULT_MAX_MANIFEST_BYTES,
+            max_binary_bytes: DEFAULT_MAX_BINARY_BYTES,
+        }
+    }
+
+    /// Validate repository slug and asset filename before performing network calls.
+    pub fn validate(&self) -> Result<(), SessionOpsError> {
+        validate_github_repo(&self.repo)?;
+        validate_asset_filename(&self.expected_asset_name)?;
+        Ok(())
+    }
+}
+
+/// A validated GitHub Release binary asset ready for download and SHA-256 verification.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct VerifiedReleaseAsset {
+    /// Release tag name (e.g. `v0.2.0`).
+    pub tag: String,
+    /// Parsed semantic version of the release.
+    pub version: Version,
+    /// Asset filename matching `expected_asset_name`.
+    pub asset_name: String,
+    /// Canonical HTTPS download URL pinned to `https://github.com/<repo>/releases/download/<tag>/<asset>`.
+    pub download_url: String,
+    /// Exact expected byte size reported by GitHub Releases.
+    pub expected_size: u64,
+    /// Mandatory SHA-256 digest reported by GitHub Releases.
+    pub expected_digest: ContentDigest,
+}
+
+/// Outcome of comparing a parsed GitHub release manifest against the running version.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ReleaseEvaluation {
+    /// Running version is already up to date (or newer than the release).
+    UpToDate {
+        /// Running version.
+        current_version: Version,
+        /// Latest evaluated release version.
+        latest_version: Version,
+    },
+    /// A newer verified release asset is available for download.
+    UpdateAvailable(VerifiedReleaseAsset),
+}
+
+/// Report returned after atomically installing a SHA-256 verified binary.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct UpdateApplyReport {
+    /// Path of the replaced executable.
+    pub target_path: PathBuf,
+    /// Exact byte size installed.
+    pub bytes_written: u64,
+    /// Verified SHA-256 digest of the installed executable.
+    pub verified_digest: ContentDigest,
+}
+
+/// High-level outcome of [`SelfUpdater::run_update`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum UpdateExecutionOutcome {
+    /// Package manager owns the installation; caller should delegate cleanly.
+    DelegatedToPackageManager {
+        /// Detected installation ownership.
+        ownership: InstallOwnership,
+        /// Concrete delegation command / guidance.
+        plan: DelegatedUpdateCommand,
+    },
+    /// Standalone installation is already up to date.
+    AlreadyUpToDate {
+        /// Current running version.
+        current_version: Version,
+        /// Latest release version checked.
+        latest_version: Version,
+    },
+    /// Check-only mode found a newer verified release asset without modifying disk.
+    UpdateAvailableOnly(VerifiedReleaseAsset),
+    /// Standalone binary was downloaded, SHA-256 verified, and atomically replaced.
+    Installed {
+        /// Installed release asset metadata.
+        asset: VerifiedReleaseAsset,
+        /// Atomic replacement report.
+        report: UpdateApplyReport,
+    },
+}
+
+#[derive(Debug, Deserialize)]
+struct RawGitHubRelease {
+    tag_name: String,
+    draft: bool,
+    prerelease: bool,
+    assets: Vec<RawGitHubAsset>,
+}
+
+#[derive(Debug, Deserialize)]
+struct RawGitHubAsset {
+    name: String,
+    state: String,
+    size: u64,
+    digest: Option<String>,
+    browser_download_url: String,
+}
+
+/// Parse a GitHub Releases API JSON payload and validate the matching platform binary asset.
+pub fn parse_and_select_release_asset(
+    manifest_json: &[u8],
+    config: &ReleaseCheckConfig,
+) -> Result<ReleaseEvaluation, SessionOpsError> {
+    config.validate()?;
+    if manifest_json.len() > config.max_manifest_bytes {
+        return Err(SessionOpsError::LimitExceeded {
+            resource: "updater_manifest_bytes",
+            observed: u64::try_from(manifest_json.len()).unwrap_or(u64::MAX),
+            max: u64::try_from(config.max_manifest_bytes).unwrap_or(u64::MAX),
+        });
+    }
+    let release: RawGitHubRelease = serde_json::from_slice(manifest_json).map_err(|err| {
+        SessionOpsError::Parse(format!("invalid GitHub release manifest JSON: {err}"))
+    })?;
+
+    if release.draft {
+        return Err(SessionOpsError::SecurityPolicy(format!(
+            "GitHub release `{}` is a draft and cannot be installed",
+            release.tag_name
+        )));
+    }
+    if release.prerelease && config.channel != UpdateChannel::Canary {
+        return Err(SessionOpsError::SecurityPolicy(format!(
+            "GitHub release `{}` is a prerelease; switch to the canary channel to install it",
+            release.tag_name
+        )));
+    }
+
+    let version_str = release
+        .tag_name
+        .strip_prefix('v')
+        .unwrap_or(release.tag_name.as_str());
+    let release_version = Version::parse(version_str).map_err(|err| {
+        SessionOpsError::Parse(format!(
+            "GitHub release tag `{}` is not valid semver: {err}",
+            release.tag_name
+        ))
+    })?;
+
+    if release_version <= config.current_version {
+        return Ok(ReleaseEvaluation::UpToDate {
+            current_version: config.current_version.clone(),
+            latest_version: release_version,
+        });
+    }
+
+    let matching: Vec<&RawGitHubAsset> = release
+        .assets
+        .iter()
+        .filter(|asset| asset.name == config.expected_asset_name)
+        .collect();
+    let [asset] = matching.as_slice() else {
+        return Err(SessionOpsError::NotFound(format!(
+            "GitHub release `{}` has {} assets named `{}` (expected exactly 1)",
+            release.tag_name,
+            matching.len(),
+            config.expected_asset_name
+        )));
+    };
+
+    if asset.state != "uploaded" {
+        return Err(SessionOpsError::SecurityPolicy(format!(
+            "release asset `{}` is not in uploaded state (`{}`)",
+            asset.name, asset.state
+        )));
+    }
+    let max_bin_u64 = u64::try_from(config.max_binary_bytes).unwrap_or(u64::MAX);
+    if asset.size == 0 || asset.size > max_bin_u64 {
+        return Err(SessionOpsError::LimitExceeded {
+            resource: "updater_binary_bytes",
+            observed: asset.size,
+            max: max_bin_u64,
+        });
+    }
+
+    let raw_digest = asset.digest.as_deref().ok_or_else(|| {
+        SessionOpsError::SecurityPolicy(format!(
+            "release asset `{}` has no SHA-256 digest; refusing unverified binary",
+            asset.name
+        ))
+    })?;
+    let hex_part = raw_digest.strip_prefix("sha256:").ok_or_else(|| {
+        SessionOpsError::SecurityPolicy(format!(
+            "release asset `{}` digest must use `sha256:` algorithm",
+            asset.name
+        ))
+    })?;
+    let expected_digest =
+        ContentDigest::from_hex(hex_part.to_ascii_lowercase()).map_err(|err| {
+            SessionOpsError::IntegrityMismatch(format!(
+                "invalid release asset SHA-256 digest: {err}"
+            ))
+        })?;
+
+    let expected_url = format!(
+        "https://github.com/{}/releases/download/{}/{}",
+        config.repo, release.tag_name, config.expected_asset_name
+    );
+    if asset.browser_download_url != expected_url {
+        return Err(SessionOpsError::SecurityPolicy(format!(
+            "release asset `{}` download URL does not match pinned GitHub release path",
+            asset.name
+        )));
+    }
+    let parsed_url = Url::parse(&asset.browser_download_url)
+        .map_err(|err| SessionOpsError::SecurityPolicy(format!("invalid asset URL: {err}")))?;
+    let _origin = canonical_https_origin(&parsed_url)?;
+
+    Ok(ReleaseEvaluation::UpdateAvailable(VerifiedReleaseAsset {
+        tag: release.tag_name,
+        version: release_version,
+        asset_name: asset.name.clone(),
+        download_url: expected_url,
+        expected_size: asset.size,
+        expected_digest,
+    }))
+}
+
+/// Verify downloaded binary bytes against exact expected size and SHA-256 digest using
+/// constant-time digest comparison (`CS-34`).
+pub fn verify_downloaded_binary(
+    bytes: &[u8],
+    expected_size: u64,
+    expected_digest: &ContentDigest,
+) -> Result<ContentDigest, SessionOpsError> {
+    let observed_size = u64::try_from(bytes.len()).unwrap_or(u64::MAX);
+    if observed_size != expected_size {
+        return Err(SessionOpsError::IntegrityMismatch(format!(
+            "downloaded binary size mismatch: expected {expected_size} bytes, got {observed_size} bytes"
+        )));
+    }
+    let actual_digest = ContentDigest::sha256_of(bytes);
+    if !constant_time_eq(
+        actual_digest.as_hex().as_bytes(),
+        expected_digest.as_hex().as_bytes(),
+    ) {
+        return Err(SessionOpsError::IntegrityMismatch(format!(
+            "downloaded binary SHA-256 mismatch: expected {}, got {}",
+            expected_digest.as_hex(),
+            actual_digest.as_hex()
+        )));
+    }
+    Ok(actual_digest)
+}
+
+/// Verify `binary_bytes` and atomically replace `target_path` without following symlinks.
+///
+/// Any size mismatch, SHA-256 mismatch, symlink at `target_path` or its parent, or write failure
+/// leaves the original executable completely untouched.
+pub fn apply_verified_binary_update(
+    target_path: &Path,
+    binary_bytes: &[u8],
+    expected_size: u64,
+    expected_digest: &ContentDigest,
+) -> Result<UpdateApplyReport, SessionOpsError> {
+    let verified_digest = verify_downloaded_binary(binary_bytes, expected_size, expected_digest)?;
+
+    let parent = target_path.parent().ok_or_else(|| {
+        SessionOpsError::InvalidInput("target executable path has no parent directory".to_owned())
+    })?;
+    let file_name = target_path.file_name().ok_or_else(|| {
+        SessionOpsError::InvalidInput("target executable path has no file name".to_owned())
+    })?;
+
+    if parent.is_symlink() {
+        return Err(SessionOpsError::SecurityPolicy(
+            "refusing to update binary inside a symlinked parent directory".to_owned(),
+        ));
+    }
+    if target_path.is_symlink() {
+        return Err(SessionOpsError::SecurityPolicy(
+            "refusing to replace a symlinked target executable".to_owned(),
+        ));
+    }
+
+    let seq = TEMP_BINARY_SEQ.fetch_add(1, Ordering::Relaxed);
+    let mut temp_name = std::ffi::OsString::from(".oms-update-");
+    temp_name.push(file_name);
+    temp_name.push(format!("-{}-{seq}.tmp", std::process::id()));
+    let temp_path = parent.join(temp_name);
+
+    let write_outcome = write_and_sync_executable(&temp_path, binary_bytes);
+    if let Err(err) = write_outcome {
+        drop(fs::remove_file(&temp_path));
+        return Err(err);
+    }
+
+    if target_path.is_symlink() {
+        drop(fs::remove_file(&temp_path));
+        return Err(SessionOpsError::SecurityPolicy(
+            "target executable became a symlink before atomic rename".to_owned(),
+        ));
+    }
+    if let Err(err) = rename(&temp_path, target_path) {
+        drop(fs::remove_file(&temp_path));
+        return Err(SessionOpsError::from(err));
+    }
+    sync_directory(parent)?;
+
+    Ok(UpdateApplyReport {
+        target_path: target_path.to_path_buf(),
+        bytes_written: expected_size,
+        verified_digest,
+    })
+}
+
+/// Orchestrator combining ownership detection, redirect-enforced GitHub Release checks, SHA-256
+/// verification, and atomic executable replacement.
+pub struct SelfUpdater<T: ReleaseTransport> {
+    transport: T,
+    config: ReleaseCheckConfig,
+}
+
+impl<T: ReleaseTransport> SelfUpdater<T> {
+    /// Construct a new [`SelfUpdater`] backed by `transport` and `config`.
+    pub fn new(transport: T, config: ReleaseCheckConfig) -> Self {
+        Self { transport, config }
+    }
+
+    /// Fetch and evaluate the latest GitHub release manifest under [`ReleaseCheckConfig::redirect_policy`].
+    pub async fn check_for_update(&self) -> Result<ReleaseEvaluation, SessionOpsError> {
+        self.config.validate()?;
+        let url_str = format!(
+            "https://api.github.com/repos/{}/releases/latest",
+            self.config.repo
+        );
+        let url = Url::parse(&url_str).map_err(|err| {
+            SessionOpsError::InvalidInput(format!("invalid release API URL: {err}"))
+        })?;
+        let headers = vec![
+            (
+                "Accept".to_owned(),
+                "application/vnd.github+json".to_owned(),
+            ),
+            ("X-GitHub-Api-Version".to_owned(), "2022-11-28".to_owned()),
+        ];
+        let body = fetch_with_redirect_policy(
+            &self.transport,
+            &url,
+            &headers,
+            &self.config.redirect_policy,
+            self.config.max_manifest_bytes,
+        )
+        .await?;
+        parse_and_select_release_asset(&body, &self.config)
+    }
+
+    /// Execute a full `oms update` cycle (delegating if package-manager owned, else downloading,
+    /// SHA-256 verifying, and atomically replacing the standalone binary unless `check_only` is true).
+    pub async fn run_update(
+        &self,
+        probe: &OwnershipProbeContext,
+        check_only: bool,
+    ) -> Result<UpdateExecutionOutcome, SessionOpsError> {
+        let ownership = detect_install_ownership(probe);
+        if let Some(plan) = delegation_plan(&ownership) {
+            return Ok(UpdateExecutionOutcome::DelegatedToPackageManager { ownership, plan });
+        }
+        let target_path = match ownership {
+            InstallOwnership::StandaloneBinary { binary_path } => binary_path,
+            _ => probe.executable_path.clone(),
+        };
+
+        let evaluation = self.check_for_update().await?;
+        match evaluation {
+            ReleaseEvaluation::UpToDate {
+                current_version,
+                latest_version,
+            } => Ok(UpdateExecutionOutcome::AlreadyUpToDate {
+                current_version,
+                latest_version,
+            }),
+            ReleaseEvaluation::UpdateAvailable(asset) => {
+                if check_only {
+                    return Ok(UpdateExecutionOutcome::UpdateAvailableOnly(asset));
+                }
+                let download_url = Url::parse(&asset.download_url).map_err(|err| {
+                    SessionOpsError::SecurityPolicy(format!("invalid asset URL: {err}"))
+                })?;
+                let bytes = fetch_with_redirect_policy(
+                    &self.transport,
+                    &download_url,
+                    &[],
+                    &self.config.redirect_policy,
+                    self.config.max_binary_bytes,
+                )
+                .await?;
+                let report = apply_verified_binary_update(
+                    &target_path,
+                    &bytes,
+                    asset.expected_size,
+                    &asset.expected_digest,
+                )?;
+                Ok(UpdateExecutionOutcome::Installed { asset, report })
+            }
+        }
+    }
+}
+
+fn write_and_sync_executable(temp_path: &Path, bytes: &[u8]) -> Result<(), SessionOpsError> {
+    let mut file = File::options()
+        .write(true)
+        .create_new(true)
+        .open(temp_path)?;
+    file.write_all(bytes)?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        file.set_permissions(fs::Permissions::from_mode(0o755))?;
+    }
+    file.sync_all()?;
+    Ok(())
+}
+
+fn constant_time_eq(left: &[u8], right: &[u8]) -> bool {
+    if left.len() != right.len() {
+        return false;
+    }
+    let mut diff: u8 = 0;
+    for (&lhs, &rhs) in left.iter().zip(right.iter()) {
+        diff |= lhs ^ rhs;
+    }
+    diff == 0
+}
+
+fn validate_github_repo(repo: &str) -> Result<(), SessionOpsError> {
+    let Some((owner, name)) = repo.split_once('/') else {
+        return Err(SessionOpsError::InvalidIdentifier {
+            field: "github_repo",
+            reason: "must have `owner/repo` format".to_owned(),
+        });
+    };
+    if owner.is_empty() || name.is_empty() || name.contains('/') {
+        return Err(SessionOpsError::InvalidIdentifier {
+            field: "github_repo",
+            reason: "must contain exactly one `/` separating non-empty owner and repo".to_owned(),
+        });
+    }
+    let valid_part = |part: &str| {
+        part.len() <= 100
+            && !part.contains("..")
+            && part
+                .bytes()
+                .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_' | b'.'))
+    };
+    if !valid_part(owner) || !valid_part(name) {
+        return Err(SessionOpsError::InvalidIdentifier {
+            field: "github_repo",
+            reason: "contains disallowed characters".to_owned(),
+        });
+    }
+    Ok(())
+}
+
+fn validate_asset_filename(name: &str) -> Result<(), SessionOpsError> {
+    if name.is_empty()
+        || name.len() > 128
+        || name.contains('/')
+        || name.contains('\\')
+        || name.contains("..")
+        || !name
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_' | b'.'))
+    {
+        return Err(SessionOpsError::InvalidIdentifier {
+            field: "expected_asset_name",
+            reason: "asset filename must be a clean basename without path separators".to_owned(),
+        });
+    }
+    Ok(())
+}
