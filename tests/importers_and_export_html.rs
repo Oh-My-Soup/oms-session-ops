@@ -1,0 +1,400 @@
+//! Behavior tests for external session importers (`@claude`, `@codex`, `@agy`) and offline
+//! zero-XSS HTML export.
+
+use std::fs;
+
+use oms_platform_fs_safe::ConfinedRoot;
+use oms_session_ops::{
+    ExportThemeMode, ForeignSource, HtmlExportOptions, ImportLimits, ImportMetadataHint,
+    ImportedBranch, ImportedBranchId, ImportedMessage, ImportedMessageId, ImportedSession,
+    ImportedSessionId, MessageContentBlock, MessageRole, SessionOpsError, SubagentTrace,
+    ThemeTokens, detect_foreign_source, escape_html_attr, escape_html_text,
+    escape_json_for_script_tag, export_session_to_html, import_session_from_confined_root,
+    import_session_from_path, import_session_from_str, validate_css_token_value,
+    write_session_html_file,
+};
+use serde_json::json;
+use tempfile::TempDir;
+
+const CLAUDE_SAMPLE_JSONL: &str = r#"{"type":"user","uuid":"u-root","parentUuid":null,"sessionId":"claude-sess-alpha","cwd":"/home/alice/project","timestamp":"2026-12-20T10:00:00Z","message":{"role":"user","content":"Inspect src/main.rs for bugs"}}
+{"type":"user","uuid":"u-meta","parentUuid":"u-root","timestamp":"2026-12-20T10:00:01Z","message":{"role":"user","content":"<system-reminder>Internal context note</system-reminder>"}}
+{"type":"assistant","uuid":"a-tool","parentUuid":"u-meta","timestamp":"2026-12-20T10:00:02Z","message":{"role":"assistant","model":"claude-sonnet-4-5","stop_reason":"tool_use","usage":{"input_tokens":120,"output_tokens":45,"cache_read_input_tokens":30,"cache_creation_input_tokens":5},"content":[{"type":"thinking","thinking":"I should read src/main.rs first."},{"type":"text","text":"Reading the file now."},{"type":"tool_use","id":"toolu_read_alpha","name":"read","input":{"path":"src/main.rs"}}]}}
+{"type":"user","uuid":"u-tool-res","parentUuid":"a-tool","timestamp":"2026-12-20T10:00:03Z","message":{"role":"user","content":[{"type":"tool_result","tool_use_id":"toolu_read_alpha","content":"fn main() {}","is_error":false}]}}
+{"type":"user","uuid":"u-bash-in","parentUuid":"u-tool-res","timestamp":"2026-12-20T10:00:04Z","message":{"role":"user","content":"<bash-input>cargo test</bash-input>"}}
+{"type":"user","uuid":"u-bash-out","parentUuid":"u-bash-in","timestamp":"2026-12-20T10:00:05Z","message":{"role":"user","content":"<bash-stdout>ok 12 passed</bash-stdout>"}}
+{"type":"assistant","uuid":"a-branch-alt","parentUuid":"u-tool-res","timestamp":"2026-12-20T10:00:06Z","message":{"role":"assistant","model":"claude-sonnet-4-5","stop_reason":"end_turn","content":[{"type":"text","text":"Alternative branch reply."}]}}
+{"type":"custom-title","customTitle":"Bug Hunt Session"}
+"#;
+
+const CODEX_SAMPLE_JSONL: &str = r#"{"type":"session_meta","timestamp":"2026-12-21T08:00:00Z","payload":{"id":"codex-sess-beta","cwd":"/home/bob/service","timestamp":"2026-12-21T08:00:00Z"}}
+{"type":"turn_context","timestamp":"2026-12-21T08:00:01Z","payload":{"model":"gpt-5.2-codex"}}
+{"type":"event_msg","timestamp":"2026-12-21T08:00:02Z","payload":{"type":"user_message","message":"Run unit tests and summarize"}}
+{"type":"response_item","timestamp":"2026-12-21T08:00:02Z","payload":{"type":"message","role":"user","content":[{"type":"input_text","text":"Run unit tests and summarize"}]}}
+{"type":"response_item","timestamp":"2026-12-21T08:00:03Z","payload":{"type":"reasoning","summary":[{"type":"summary_text","text":"Executing cargo test via local shell."}]}}
+{"type":"response_item","timestamp":"2026-12-21T08:00:04Z","payload":{"type":"function_call","call_id":"call_shell_alpha","name":"bash","arguments":"{\"command\":\"cargo test\"}"}}
+{"type":"response_item","timestamp":"2026-12-21T08:00:05Z","payload":{"type":"function_call_output","call_id":"call_shell_alpha","output":"test result: ok. 5 passed"}}
+{"type":"response_item","timestamp":"2026-12-21T08:00:06Z","payload":{"type":"message","role":"assistant","content":[{"type":"output_text","text":"All 5 unit tests passed."}]}}
+{"type":"event_msg","timestamp":"2026-12-21T08:00:07Z","payload":{"type":"thread_name_updated","thread_name":"Codex Test Run"}}
+{"type":"event_msg","timestamp":"2026-12-21T08:00:08Z","payload":{"type":"thread_rolled_back","num_turns":1}}
+{"type":"response_item","timestamp":"2026-12-21T08:00:09Z","payload":{"type":"message","role":"user","content":[{"type":"input_text","text":"Try integration tests instead"}]}}
+{"type":"compacted","timestamp":"2026-12-21T08:00:10Z","payload":{"message":"Prior turn summarized."}}
+"#;
+
+const ANTIGRAVITY_SAMPLE_JSONL: &str = r#"{"step_index":3,"type":"EXECUTION_RESULT","source":"MODEL","status":"DONE","created_at":"2026-12-22T12:00:03Z","content":"Step Id: 3\nCreated At: 2026-12-22T12:00:03Z\nCompleted At: 2026-12-22T12:00:04Z\nFound 4 matching symbols"}
+{"step_index":1,"type":"USER_INPUT","source":"USER","created_at":"2026-12-22T12:00:00Z","conversation_id":"agy-conv-gamma","workspace":"/home/carol/workspace","title":"Antigravity Audit","content":"<USER_REQUEST>\nFind all parser entrypoints\n</USER_REQUEST>"}
+{"step_index":2,"type":"PLANNER_RESPONSE","source":"MODEL","status":"DONE","created_at":"2026-12-22T12:00:01Z","model":"gemini-3-pro","thinking":"Search the codebase with grep.","content":"Searching for parser entrypoints.","input_tokens":500,"output_tokens":120,"cache_read_tokens":80,"tool_calls":[{"name":"grep","args":{"query":"fn parse"}}]}
+{"step_index":4,"type":"CHECKPOINT","created_at":"2026-12-22T12:00:05Z","content":"Completed parser discovery phase."}
+"#;
+
+#[test]
+fn claude_jsonl_import_preserves_messages_tools_bash_and_branches() {
+    assert_eq!(
+        detect_foreign_source(CLAUDE_SAMPLE_JSONL),
+        Some(ForeignSource::Claude)
+    );
+    assert_eq!(
+        ForeignSource::parse_tag("@claude").unwrap(),
+        ForeignSource::Claude
+    );
+
+    let session = import_session_from_str(
+        ForeignSource::Claude,
+        CLAUDE_SAMPLE_JSONL,
+        &ImportLimits::default(),
+        &ImportMetadataHint::default(),
+    )
+    .expect("Claude JSONL should import cleanly");
+
+    assert_eq!(session.id.as_str(), "claude-sess-alpha");
+    assert_eq!(session.title.as_deref(), Some("Bug Hunt Session"));
+    assert_eq!(session.cwd.as_deref(), Some("/home/alice/project"));
+    assert_eq!(session.branches.len(), 2);
+
+    // Check assistant usage checked sum (120 + 45 + 30 + 5 = 200) and paired tool_result name.
+    let assistant = session
+        .messages
+        .iter()
+        .find(|msg| msg.role == MessageRole::Assistant && msg.usage.is_some())
+        .expect("assistant message with usage should exist");
+    assert_eq!(assistant.usage.unwrap().total_tokens, 200);
+
+    let tool_result = session
+        .messages
+        .iter()
+        .find(|msg| msg.role == MessageRole::ToolResult)
+        .expect("tool result message should exist");
+    assert!(matches!(
+        tool_result.blocks.first(),
+        Some(MessageContentBlock::ToolResult { tool_name, output, is_error: false, .. })
+            if tool_name == "read" && output == "fn main() {}"
+    ));
+
+    // Check bash input + stdout folded into one BashExecution message.
+    let bash_msgs: Vec<&ImportedMessage> = session
+        .messages
+        .iter()
+        .filter(|msg| msg.role == MessageRole::BashExecution)
+        .collect();
+    assert_eq!(bash_msgs.len(), 1);
+    assert_eq!(bash_msgs[0].blocks.len(), 2);
+
+    // Harness `<system-reminder>` turn should be marked meta.
+    assert!(session.messages.iter().any(|msg| msg.is_meta));
+}
+
+#[test]
+fn codex_jsonl_import_deduplicates_events_and_forks_on_rollback() {
+    assert_eq!(
+        detect_foreign_source(CODEX_SAMPLE_JSONL),
+        Some(ForeignSource::Codex)
+    );
+    assert_eq!(
+        ForeignSource::parse_tag("@codex").unwrap(),
+        ForeignSource::Codex
+    );
+
+    let session = import_session_from_str(
+        ForeignSource::Codex,
+        CODEX_SAMPLE_JSONL,
+        &ImportLimits::default(),
+        &ImportMetadataHint::default(),
+    )
+    .expect("Codex JSONL should import cleanly");
+
+    assert_eq!(session.id.as_str(), "codex-sess-beta");
+    assert_eq!(session.title.as_deref(), Some("Codex Test Run"));
+    assert_eq!(session.cwd.as_deref(), Some("/home/bob/service"));
+    assert_eq!(session.branches.len(), 2);
+    assert_eq!(session.active_branch_id.as_str(), "rollback-1");
+
+    // Duplicate `user_message` event matching canonical `response_item` must not double-emit.
+    let first_prompt_matches = session
+        .messages
+        .iter()
+        .filter(|msg| msg.plain_text().contains("Run unit tests and summarize"))
+        .count();
+    assert_eq!(first_prompt_matches, 1);
+
+    // Paired tool result inherits tool name `bash` from `function_call`.
+    let tool_res = session
+        .messages
+        .iter()
+        .find(|msg| msg.role == MessageRole::ToolResult)
+        .expect("Codex tool result should exist");
+    assert!(matches!(
+        tool_res.blocks.first(),
+        Some(MessageContentBlock::ToolResult { tool_name, .. }) if tool_name == "bash"
+    ));
+
+    // Compaction entry preserved.
+    assert!(
+        session
+            .messages
+            .iter()
+            .any(|msg| msg.role == MessageRole::Compaction)
+    );
+}
+
+#[test]
+fn antigravity_jsonl_import_orders_steps_and_pairs_model_tool_outputs() {
+    assert_eq!(
+        detect_foreign_source(ANTIGRAVITY_SAMPLE_JSONL),
+        Some(ForeignSource::Antigravity)
+    );
+    assert_eq!(
+        ForeignSource::parse_tag("@agy").unwrap(),
+        ForeignSource::Antigravity
+    );
+
+    let session = import_session_from_str(
+        ForeignSource::Antigravity,
+        ANTIGRAVITY_SAMPLE_JSONL,
+        &ImportLimits::default(),
+        &ImportMetadataHint::default(),
+    )
+    .expect("Antigravity JSONL should import cleanly");
+
+    assert_eq!(session.id.as_str(), "agy-conv-gamma");
+    assert_eq!(session.title.as_deref(), Some("Antigravity Audit"));
+    assert_eq!(session.cwd.as_deref(), Some("/home/carol/workspace"));
+    assert_eq!(session.messages.len(), 4);
+
+    // First message is step 1 USER_INPUT with `<USER_REQUEST>` wrapper stripped.
+    assert_eq!(session.messages[0].role, MessageRole::User);
+    assert_eq!(
+        session.messages[0].plain_text(),
+        "Find all parser entrypoints"
+    );
+
+    // Second message is PLANNER_RESPONSE with thinking + usage.
+    assert_eq!(session.messages[1].role, MessageRole::Assistant);
+    assert_eq!(session.messages[1].usage.unwrap().total_tokens, 700);
+
+    // Third message is paired MODEL tool output with bookkeeping header stripped.
+    assert_eq!(session.messages[2].role, MessageRole::ToolResult);
+    assert!(matches!(
+        session.messages[2].blocks.first(),
+        Some(MessageContentBlock::ToolResult { tool_name, output, .. })
+            if tool_name == "grep" && output == "Found 4 matching symbols"
+    ));
+
+    // Fourth message is CHECKPOINT compaction.
+    assert_eq!(session.messages[3].role, MessageRole::Compaction);
+}
+
+#[test]
+fn importers_enforce_bounded_size_and_confined_file_reads() {
+    let tiny_limits = ImportLimits {
+        max_input_bytes: 64,
+        ..ImportLimits::default()
+    };
+    let err = import_session_from_str(
+        ForeignSource::Claude,
+        CLAUDE_SAMPLE_JSONL,
+        &tiny_limits,
+        &ImportMetadataHint::default(),
+    )
+    .expect_err("oversized transcript must fail closed");
+    assert!(matches!(
+        err,
+        SessionOpsError::LimitExceeded {
+            resource: "import_input_bytes",
+            ..
+        }
+    ));
+
+    let temp_dir = TempDir::new().expect("tempdir");
+    let file_path = temp_dir.path().join("sample.jsonl");
+    fs::write(&file_path, CODEX_SAMPLE_JSONL).expect("write transcript");
+
+    let from_path =
+        import_session_from_path(ForeignSource::Codex, &file_path, &ImportLimits::default())
+            .expect("regular file import should succeed");
+    assert_eq!(from_path.id.as_str(), "codex-sess-beta");
+
+    let root = ConfinedRoot::open(temp_dir.path()).expect("confined root");
+    let from_root = import_session_from_confined_root(
+        ForeignSource::Codex,
+        &root,
+        "sample.jsonl",
+        &ImportLimits::default(),
+    )
+    .expect("confined root import should succeed");
+    assert_eq!(from_root.id.as_str(), "codex-sess-beta");
+
+    #[cfg(unix)]
+    {
+        let link_path = temp_dir.path().join("link.jsonl");
+        std::os::unix::fs::symlink(&file_path, &link_path).expect("create symlink");
+        let sym_err =
+            import_session_from_path(ForeignSource::Codex, &link_path, &ImportLimits::default())
+                .expect_err("symlink transcript must be refused");
+        assert!(matches!(sym_err, SessionOpsError::SecurityPolicy(_)));
+    }
+}
+
+#[test]
+fn html_export_renders_offline_themed_viewer_with_branches_tools_and_subagents() {
+    let mut session = import_session_from_str(
+        ForeignSource::Claude,
+        CLAUDE_SAMPLE_JSONL,
+        &ImportLimits::default(),
+        &ImportMetadataHint::default(),
+    )
+    .expect("import sample");
+
+    session.subagent_traces.push(SubagentTrace {
+        trace_id: "sub-audit".to_owned(),
+        agent_name: "Security Reviewer".to_owned(),
+        parent_message_id: Some(session.messages[0].id.clone()),
+        started_at_ms: 1_766_224_802_000,
+        finished_at_ms: Some(1_766_224_804_500),
+        status: "completed".to_owned(),
+        summary: Some("Verified zero unsafe blocks.".to_owned()),
+        messages: Vec::new(),
+    });
+
+    let options = HtmlExportOptions {
+        theme_mode: ExportThemeMode::Dark,
+        ..HtmlExportOptions::default()
+    };
+    let html = export_session_to_html(&session, &options).expect("export HTML");
+
+    assert!(html.contains("data-theme=\"dark\""));
+    assert!(html.contains("oms-theme-toggle"));
+    assert!(html.contains("branch-switcher"));
+    assert!(html.contains("details class=\"tool-card\""));
+    assert!(html.contains("subagent-timeline"));
+    assert!(html.contains("Security Reviewer"));
+    assert!(html.contains("Content-Security-Policy"));
+    // Zero external CDN references!
+    assert!(!html.contains("https://"));
+    assert!(!html.contains("http://"));
+    assert!(!html.contains("<script src="));
+    assert!(!html.contains("<link rel=\"stylesheet\""));
+
+    let temp_dir = TempDir::new().expect("tempdir");
+    let out_file = temp_dir.path().join("export.html");
+    let written = write_session_html_file(&session, &out_file, &options).expect("write HTML");
+    assert_eq!(written, html.len());
+    assert_eq!(fs::read_to_string(&out_file).expect("read HTML"), html);
+}
+
+#[test]
+fn html_export_escapes_xss_payloads_across_html_attributes_json_and_css() {
+    let xss_script = "</script><script>alert('xss')</script>";
+    let xss_attr = "\" autofocus onfocus=\"alert(1)\" x=\"";
+    let xss_img = "<img src=x onerror=alert(1)><!--\u{2028}\u{2029}";
+
+    assert!(!escape_html_text(xss_script).contains("<script>"));
+    assert!(!escape_html_attr(xss_attr).contains('"'));
+
+    let escaped_json =
+        escape_json_for_script_tag(&json!({ "evil": xss_script, "comment": xss_img }))
+            .expect("escape JSON");
+    assert!(!escaped_json.contains("</script>"));
+    assert!(!escaped_json.contains("<!--"));
+    assert!(!escaped_json.contains('\u{2028}'));
+    assert!(!escaped_json.contains('\u{2029}'));
+    assert!(escaped_json.contains("\\u003c/script\\u003e"));
+
+    let branch_id = ImportedBranchId::new("main").expect("branch id");
+    let msg_id = ImportedMessageId::new("msg-xss").expect("msg id");
+    let hostile_session = ImportedSession {
+        id: ImportedSessionId::new("sess-xss").expect("session id"),
+        source: ForeignSource::Claude,
+        title: Some(format!("{xss_script} {xss_img}")),
+        cwd: Some(format!("/tmp/{xss_attr}")),
+        created_at_ms: 1_700_000_000_000,
+        modified_at_ms: 1_700_000_001_000,
+        forked_from: None,
+        messages: vec![ImportedMessage {
+            id: msg_id.clone(),
+            parent_id: None,
+            branch_id: branch_id.clone(),
+            role: MessageRole::Assistant,
+            timestamp_ms: 1_700_000_000_500,
+            model: Some(xss_img.to_owned()),
+            stop_reason: Some("stop".to_owned()),
+            blocks: vec![
+                MessageContentBlock::Text {
+                    text: xss_script.to_owned(),
+                },
+                MessageContentBlock::ToolUse {
+                    call_id: xss_attr.to_owned(),
+                    name: xss_img.to_owned(),
+                    arguments: json!({ "payload": xss_script }),
+                },
+            ],
+            usage: None,
+            is_meta: false,
+            error_message: Some(xss_img.to_owned()),
+        }],
+        branches: vec![ImportedBranch {
+            id: branch_id.clone(),
+            name: xss_script.to_owned(),
+            fork_from_message_id: None,
+            head_message_id: Some(msg_id),
+            message_count: 1,
+        }],
+        active_branch_id: branch_id,
+        subagent_traces: Vec::new(),
+        warnings: Vec::new(),
+    };
+
+    let html = export_session_to_html(&hostile_session, &HtmlExportOptions::default())
+        .expect("export hostile session");
+    let (dom_part, script_tail) = html
+        .split_once("<script id=\"oms-session-data\" type=\"application/json\">")
+        .expect("embedded JSON script tag must exist");
+    let (json_payload, _) = script_tail
+        .split_once("</script>")
+        .expect("closing script tag must exist");
+
+    assert!(!dom_part.contains("<script>alert"));
+    assert!(!dom_part.contains("<img src=x"));
+    assert!(!dom_part.contains("\" autofocus onfocus="));
+    assert!(!json_payload.contains('<'));
+    assert!(!json_payload.contains('>'));
+    assert!(!json_payload.contains('&'));
+    assert!(!json_payload.contains('\u{2028}'));
+    assert!(!json_payload.contains('\u{2029}'));
+    let roundtrip: ImportedSession =
+        serde_json::from_str(json_payload).expect("embedded JSON payload must round-trip cleanly");
+    assert_eq!(roundtrip.id, hostile_session.id);
+
+    // Malicious CSS token values must fail closed.
+    let mut bad_tokens = ThemeTokens::oms_dark();
+    bad_tokens.bg = "#000; } body { background: url(https://evil.example/a.png);".to_owned();
+    let css_err = validate_css_token_value("--bg", &bad_tokens.bg)
+        .expect_err("CSS injection token must fail closed");
+    assert!(matches!(css_err, SessionOpsError::SecurityPolicy(_)));
+
+    let bad_opts = HtmlExportOptions {
+        dark_tokens: bad_tokens,
+        ..HtmlExportOptions::default()
+    };
+    let export_err = export_session_to_html(&hostile_session, &bad_opts)
+        .expect_err("export with injected CSS token must fail closed");
+    assert!(matches!(export_err, SessionOpsError::SecurityPolicy(_)));
+}
