@@ -5,7 +5,7 @@ use std::{
     collections::{BTreeMap, HashMap},
     fs,
     future::Future,
-    path::PathBuf,
+    path::{Path, PathBuf},
     pin::Pin,
     sync::{Arc, Mutex},
 };
@@ -17,9 +17,9 @@ use oms_session_ops::{
     TargetServicePlatform, TransportResponse, UpdateChannel, UpdateExecutionOutcome,
     WindowsServiceAccount, apply_verified_binary_update, delegation_plan, detect_install_ownership,
     fetch_with_redirect_policy, generate_service_unit, github_asset_redirect_policy,
-    parse_and_select_release_asset, parse_service_cli_args, parse_systemd_exec_start,
-    quote_systemd_word, quote_windows_command_arg, render_launchd_plist, render_systemd_unit,
-    render_winsw_xml, verify_downloaded_binary, verify_winsw_binary_sha256,
+    launchd_lifecycle_commands, parse_and_select_release_asset, parse_service_cli_args,
+    parse_systemd_exec_start, quote_systemd_word, quote_windows_command_arg, render_launchd_plist,
+    render_systemd_unit, render_winsw_xml, verify_downloaded_binary, verify_winsw_binary_sha256,
 };
 use semver::Version;
 use serde_json::json;
@@ -493,4 +493,402 @@ async fn updater_enforces_redirect_policy_strips_auth_verifies_sha256_and_reject
         let mode = fs::metadata(&target_bin).unwrap().permissions().mode() & 0o777;
         assert_eq!(mode, 0o755, "updated executable must be chmod 0755");
     }
+}
+
+#[test]
+fn systemd_unit_emits_unquoted_working_directory_escapes_dollar_and_blocks_line_continuation() {
+    let mut manifest = sample_service_manifest();
+    manifest.executable = PathBuf::from("/bin/true");
+    manifest.working_directory = PathBuf::from("/tmp/work dir %h");
+    manifest.arguments = vec![
+        "$HOME".to_owned(),
+        "${PATH}".to_owned(),
+        "$$literal".to_owned(),
+        "%u".to_owned(),
+    ];
+    manifest.environment.clear();
+    manifest
+        .environment
+        .insert("LITERAL_PRICE".to_owned(), "$10 %u".to_owned());
+
+    let unit = render_systemd_unit(&manifest).expect("render systemd unit");
+    assert!(
+        unit.content
+            .contains("WorkingDirectory=/tmp/work dir %%h\n"),
+        "WorkingDirectory= must be unquoted with %% escaped: {}",
+        unit.content
+    );
+    assert!(
+        !unit.content.contains("WorkingDirectory=\""),
+        "WorkingDirectory= must never be quoted"
+    );
+    assert!(
+        unit.content
+            .contains("\"$$HOME\" \"$${PATH}\" \"$$$$literal\" \"%%u\""),
+        "ExecStart= must escape $ as $$ and % as %%: {}",
+        unit.content
+    );
+    assert!(
+        unit.content
+            .contains("Environment=\"LITERAL_PRICE=$10 %%u\""),
+        "Environment= must not double $ (systemd.exec(5)): {}",
+        unit.content
+    );
+
+    let parsed = parse_systemd_exec_start(&unit.content).expect("roundtrip ExecStart");
+    assert_eq!(
+        parsed,
+        vec![
+            "/bin/true".to_owned(),
+            "$HOME".to_owned(),
+            "${PATH}".to_owned(),
+            "$$literal".to_owned(),
+            "%u".to_owned(),
+        ]
+    );
+
+    assert_eq!(quote_systemd_word("$VAR").expect("quote"), "\"$$VAR\"");
+
+    // Trailing backslash in WorkingDirectory= triggers systemd line continuation and must fail closed.
+    let mut bad_wd = manifest.clone();
+    bad_wd.working_directory = PathBuf::from("/tmp/continue\\");
+    let wd_err = render_systemd_unit(&bad_wd).expect_err("trailing backslash must fail closed");
+    assert!(matches!(wd_err, SessionOpsError::SecurityPolicy(_)));
+
+    // Verify rendered unit passes `systemd-analyze verify` when available on Linux.
+    #[cfg(target_os = "linux")]
+    if Path::new("/usr/bin/systemd-analyze").is_file() {
+        let mut verifiable = manifest;
+        verifiable.working_directory = PathBuf::from("/tmp");
+        let rendered = render_systemd_unit(&verifiable).expect("render verifiable unit");
+        let temp_dir = TempDir::new().expect("tempdir");
+        let unit_path = temp_dir.path().join(&rendered.unit_filename);
+        fs::write(&unit_path, &rendered.content).expect("write unit");
+        let output = std::process::Command::new("/usr/bin/systemd-analyze")
+            .arg("verify")
+            .arg(&unit_path)
+            .output()
+            .expect("run systemd-analyze");
+        assert!(
+            output.status.success(),
+            "systemd-analyze verify failed: stdout={} stderr={}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        );
+    }
+}
+
+#[test]
+fn winsw_rejects_deserialized_local_system_sddl_injection_and_account_percent_expansion() {
+    // Deserializing LocalSystem or SDDL-injected SIDs must fail immediately.
+    let local_system_json = r#"{"domain":"NT AUTHORITY","user":"SYSTEM","sid":"S-1-5-18"}"#;
+    assert!(serde_json::from_str::<WindowsServiceAccount>(local_system_json).is_err());
+
+    let sddl_inject_json = r#"{"domain":"CORP","user":"alice","sid":"S-1-5-18)(A;;FA;;;WD"}"#;
+    assert!(serde_json::from_str::<WindowsServiceAccount>(sddl_inject_json).is_err());
+
+    let sddl_suffix_json =
+        r#"{"domain":"CORP","user":"alice","sid":"S-1-5-21-100-200-300-1001)(A;;FA;;;WD"}"#;
+    assert!(serde_json::from_str::<WindowsServiceAccount>(sddl_suffix_json).is_err());
+
+    // Deserializing a ServiceManifest carrying a hostile windows_account must fail closed.
+    let mut valid_manifest_json =
+        serde_json::to_value(sample_service_manifest()).expect("serialize manifest");
+    valid_manifest_json["windows_account"] = json!({
+        "domain": "WORKSTATION",
+        "user": "alice",
+        "sid": "S-1-5-18)(A;;FA;;;WD"
+    });
+    assert!(serde_json::from_value::<ServiceManifest>(valid_manifest_json).is_err());
+
+    // `%` expansion in domain or username must fail closed in both new() and Deserialize.
+    let pct_domain =
+        WindowsServiceAccount::new("%USERDOMAIN%", "alice", "S-1-5-21-100-200-300-1001")
+            .expect_err("domain with % must fail");
+    assert!(matches!(pct_domain, SessionOpsError::SecurityPolicy(_)));
+
+    let pct_user =
+        WindowsServiceAccount::new("WORKSTATION", "%USERNAME%", "S-1-5-21-100-200-300-1001")
+            .expect_err("user with % must fail");
+    assert!(matches!(pct_user, SessionOpsError::SecurityPolicy(_)));
+
+    let pct_json =
+        r#"{"domain":"WORKSTATION","user":"%USERNAME%","sid":"S-1-5-21-100-200-300-1001"}"#;
+    assert!(serde_json::from_str::<WindowsServiceAccount>(pct_json).is_err());
+
+    let valid = WindowsServiceAccount::new("WORKSTATION", "alice", "S-1-5-21-100-200-300-1001")
+        .expect("valid account");
+    assert_eq!(valid.domain(), "WORKSTATION");
+    assert_eq!(valid.user(), "alice");
+    assert_eq!(valid.sid(), "S-1-5-21-100-200-300-1001");
+    assert!(valid.validate().is_ok());
+}
+
+#[test]
+fn launchd_lifecycle_commands_emit_concrete_uid_and_absolute_plist_path() {
+    let manifest = sample_service_manifest();
+    let unit = render_launchd_plist(&manifest).expect("render launchd plist");
+    let cmds = &unit.lifecycle_commands;
+    for argv in [
+        &cmds.install,
+        &cmds.start,
+        &cmds.stop,
+        &cmds.status,
+        &cmds.uninstall,
+    ] {
+        for token in argv {
+            assert!(
+                !token.contains("$UID"),
+                "launchctl argv must not contain unexpanded $UID: {argv:?}"
+            );
+            assert!(
+                !token.starts_with("~/"),
+                "launchctl argv must not contain unexpanded ~/: {argv:?}"
+            );
+        }
+    }
+    assert!(cmds.install[2].starts_with("gui/"));
+    assert!(
+        cmds.install[2]
+            .strip_prefix("gui/")
+            .is_some_and(|uid| !uid.is_empty() && uid.bytes().all(|byte| byte.is_ascii_digit()))
+    );
+    assert!(cmds.install[3].starts_with('/'));
+    assert!(cmds.install[3].ends_with("/Library/LaunchAgents/io.ohmysoup.oms-alice-work.plist"));
+
+    let explicit = launchd_lifecycle_commands(&manifest.service_id, 501, Path::new("/Users/alice"))
+        .expect("explicit launchd commands");
+    assert_eq!(
+        explicit.install,
+        vec![
+            "launchctl",
+            "bootstrap",
+            "gui/501",
+            "/Users/alice/Library/LaunchAgents/io.ohmysoup.oms-alice-work.plist"
+        ]
+    );
+    assert_eq!(
+        explicit.status,
+        vec!["launchctl", "print", "gui/501/io.ohmysoup.oms-alice-work"]
+    );
+}
+
+#[tokio::test]
+async fn updater_strips_all_sensitive_headers_on_cross_origin_redirect_and_supports_canary_channel()
+{
+    let canary_bin = b"canary-prerelease-binary-v0.2.0-rc.2";
+    let canary_digest = ContentDigest::sha256_of(canary_bin);
+    let releases_array = serde_json::to_vec(&json!([
+        {
+            "tag_name": "v0.3.0-draft.1",
+            "draft": true,
+            "prerelease": true,
+            "assets": []
+        },
+        {
+            "tag_name": "v0.2.0-rc.1",
+            "draft": false,
+            "prerelease": true,
+            "assets": [{
+                "name": "oms-linux-x64",
+                "state": "uploaded",
+                "size": canary_bin.len(),
+                "digest": format!("sha256:{}", canary_digest.as_hex()),
+                "browser_download_url": "https://github.com/Oh-My-Soup/oms-next/releases/download/v0.2.0-rc.1/oms-linux-x64"
+            }]
+        },
+        {
+            "tag_name": "v0.2.0-rc.2",
+            "draft": false,
+            "prerelease": true,
+            "assets": [{
+                "name": "oms-linux-x64",
+                "state": "uploaded",
+                "size": canary_bin.len(),
+                "digest": format!("sha256:{}", canary_digest.as_hex()),
+                "browser_download_url": "https://github.com/Oh-My-Soup/oms-next/releases/download/v0.2.0-rc.2/oms-linux-x64"
+            }]
+        }
+    ]))
+    .expect("releases array");
+
+    let mut routes = HashMap::new();
+    routes.insert(
+        "https://api.github.com/repos/Oh-My-Soup/oms-next/releases?per_page=20".to_owned(),
+        TransportResponse {
+            status: 200,
+            location: None,
+            body: releases_array,
+        },
+    );
+    routes.insert(
+        "https://github.com/Oh-My-Soup/oms-next/releases/download/v0.2.0-rc.2/oms-linux-x64"
+            .to_owned(),
+        TransportResponse {
+            status: 302,
+            location: Some(
+                "https://objects.githubusercontent.com/assets/oms-linux-x64-canary".to_owned(),
+            ),
+            body: Vec::new(),
+        },
+    );
+    routes.insert(
+        "https://objects.githubusercontent.com/assets/oms-linux-x64-canary".to_owned(),
+        TransportResponse {
+            status: 200,
+            location: None,
+            body: canary_bin.to_vec(),
+        },
+    );
+
+    let transport = MockTransport {
+        routes: Arc::new(routes),
+        seen_headers: Arc::new(Mutex::new(Vec::new())),
+    };
+
+    // 1. Cross-origin redirect strips Authorization, Proxy-Authorization, Cookie, and X-Api-Key.
+    let initial_url = Url::parse(
+        "https://github.com/Oh-My-Soup/oms-next/releases/download/v0.2.0-rc.2/oms-linux-x64",
+    )
+    .unwrap();
+    let sent_headers = vec![
+        ("Authorization".to_owned(), "Bearer top-secret".to_owned()),
+        (
+            "Proxy-Authorization".to_owned(),
+            "Basic cHJveHk6c2VjcmV0".to_owned(),
+        ),
+        ("Cookie".to_owned(), "session=abc123; csrf=xyz".to_owned()),
+        ("X-Api-Key".to_owned(), "api-key-secret".to_owned()),
+        ("Accept".to_owned(), "application/octet-stream".to_owned()),
+    ];
+    let body = fetch_with_redirect_policy(
+        &transport,
+        &initial_url,
+        &sent_headers,
+        &github_asset_redirect_policy(),
+        4096,
+    )
+    .await
+    .expect("cross-origin allowed redirect");
+    assert_eq!(body, canary_bin);
+
+    {
+        let headers_log = transport.seen_headers.lock().expect("lock");
+        let (_, cdn_headers) = headers_log
+            .iter()
+            .rev()
+            .find(|(url, _)| url.contains("objects.githubusercontent.com"))
+            .expect("CDN hop recorded");
+        for forbidden in [
+            "authorization",
+            "proxy-authorization",
+            "cookie",
+            "x-api-key",
+        ] {
+            assert!(
+                !cdn_headers
+                    .iter()
+                    .any(|(name, _)| name.eq_ignore_ascii_case(forbidden)),
+                "header `{forbidden}` must be stripped on cross-origin redirect: {cdn_headers:?}"
+            );
+        }
+        assert!(
+            cdn_headers
+                .iter()
+                .any(|(name, _)| name.eq_ignore_ascii_case("accept"))
+        );
+    }
+
+    // 2. UpdateChannel::Canary queries `/releases?per_page=20` and selects highest prerelease.
+    let mut canary_cfg = ReleaseCheckConfig::new(Version::new(0, 1, 0), "oms-linux-x64");
+    canary_cfg.channel = UpdateChannel::Canary;
+    canary_cfg.redirect_policy = github_asset_redirect_policy();
+    let updater = SelfUpdater::new(transport, canary_cfg);
+    let eval = updater.check_for_update().await.expect("canary check");
+    assert!(matches!(
+        eval,
+        ReleaseEvaluation::UpdateAvailable(asset) if asset.tag == "v0.2.0-rc.2"
+    ));
+}
+
+#[test]
+fn updater_ownership_preserves_path_roots_handles_windows_case_and_resolves_relative_symlinks() {
+    // Relative path must never match absolute `/nix/store`.
+    let rel_ctx = OwnershipProbeContext::standalone("nix/store/abc-oms/bin/oms");
+    assert!(matches!(
+        detect_install_ownership(&rel_ctx),
+        InstallOwnership::StandaloneBinary { .. }
+    ));
+
+    // Windows drive paths match case-insensitively across `C:\` and `c:\` (and `\\?\C:\`).
+    let mut win_npm =
+        OwnershipProbeContext::standalone(r"\\?\C:\Users\Alice\AppData\Roaming\npm\oms.cmd");
+    win_npm.npm_bin_dir = Some(PathBuf::from(r"c:\users\alice\appdata\roaming\npm"));
+    win_npm.npm_node_modules_dir = Some(PathBuf::from(
+        r"c:\users\alice\appdata\roaming\npm\node_modules",
+    ));
+    assert_eq!(
+        detect_install_ownership(&win_npm),
+        InstallOwnership::NpmGlobal
+    );
+
+    // Relative symlink inside npm global bin resolves against executable parent directory.
+    let mut rel_npm = OwnershipProbeContext::standalone("/usr/local/bin/oms");
+    rel_npm.is_regular_file = false;
+    rel_npm.symlink_target = Some(PathBuf::from(
+        "../lib/node_modules/@oh-my-soup/oms/bin/oms.js",
+    ));
+    rel_npm.npm_bin_dir = Some(PathBuf::from("/usr/local/bin"));
+    rel_npm.npm_node_modules_dir = Some(PathBuf::from("/usr/local/lib/node_modules"));
+    assert_eq!(
+        detect_install_ownership(&rel_npm),
+        InstallOwnership::NpmGlobal
+    );
+
+    // Relative symlink pointing outside `node_modules` stays StandaloneBinary.
+    let mut outside_npm = rel_npm.clone();
+    outside_npm.symlink_target = Some(PathBuf::from("../../opt/custom/oms"));
+    assert!(matches!(
+        detect_install_ownership(&outside_npm),
+        InstallOwnership::StandaloneBinary { .. }
+    ));
+
+    // Relative symlink into Homebrew Cellar resolves cleanly to Homebrew.
+    let mut rel_brew = OwnershipProbeContext::standalone("/opt/homebrew/bin/oms");
+    rel_brew.is_regular_file = false;
+    rel_brew.symlink_target = Some(PathBuf::from("../Cellar/oms/0.2.0/bin/oms"));
+    rel_brew.homebrew_prefix = Some(PathBuf::from("/opt/homebrew"));
+    assert!(matches!(
+        detect_install_ownership(&rel_brew),
+        InstallOwnership::Homebrew { .. }
+    ));
+}
+
+#[test]
+fn updater_applies_verified_binary_update_to_bare_relative_target_filename() {
+    struct RestoreCwd(PathBuf);
+    impl Drop for RestoreCwd {
+        fn drop(&mut self) {
+            drop(std::env::set_current_dir(&self.0));
+        }
+    }
+
+    let temp_dir = TempDir::new().expect("tempdir");
+    let orig_cwd = std::env::current_dir().expect("cwd");
+    let _guard = RestoreCwd(orig_cwd);
+    std::env::set_current_dir(temp_dir.path()).expect("chdir to tempdir");
+
+    let bare_target = Path::new("oms-bare");
+    fs::write(bare_target, b"old-bare").expect("seed bare binary");
+    let fresh = b"new-bare-binary-payload";
+    let digest = ContentDigest::sha256_of(fresh);
+    let report = apply_verified_binary_update(
+        bare_target,
+        fresh,
+        u64::try_from(fresh.len()).unwrap(),
+        &digest,
+    )
+    .expect("bare relative target update must sync `.` instead of failing on empty parent");
+    assert_eq!(report.bytes_written, u64::try_from(fresh.len()).unwrap());
+    assert_eq!(fs::read(bare_target).expect("read updated"), fresh);
 }

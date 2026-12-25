@@ -423,6 +423,286 @@ fn end_to_end_import_anonymize_export_html_and_archive_pipeline_preserves_privac
     archive.close().expect("close");
 }
 
+#[test]
+fn anonymizer_scrubs_urls_with_secret_queries_nested_urls_cookies_quoted_headers_and_colon_suffixes()
+ {
+    let salt = SecretSalt::new(b"scrub-bypass-regression-salt").expect("salt");
+    let mut cfg = AnonymizerConfig::with_salt(salt);
+    cfg.known_usernames.push("alice".to_owned());
+    cfg.known_repos.push("secret-billing".to_owned());
+    let mut anon = SessionAnonymizer::new(cfg);
+
+    let hostile = concat!(
+        "URL1 https://alice:hunter2@internal.corp/api?token=abc ",
+        "URL2 https://alice:hunter2@internal.corp/org/secret-billing?page=1 ",
+        "URL3 https://alice:hunter2@internal.corp/login?next=https://victim.corp/panel ",
+        "REL login?next=https://alice:hunter2@internal.corp/cb&token=tok999 ",
+        "QUERY ?next=https://alice:hunter2@internal.corp/q&secret=sec888\n",
+        "Cookie: session=sess111; csrf=csrf222; auth=auth333\n",
+        "curl -H \"Cookie: sid=cook444; pref=cook555\" ",
+        "-H \"Authorization: Bearer quotedjwt666\" ",
+        "-H 'X-Api-Key: quotedkey777' ",
+        "{\"Authorization\": \"Bearer jsonjwt888\"} ",
+        "Proxy-Authorization: Basic cHJveHk6cGFzcw==\n",
+        "alice: alice@acme.corp: 10.24.8.19: prod-db-01.internal.corp: 2001:db8::"
+    );
+
+    let out = anon.anonymize_text(hostile);
+    for leaked in [
+        "alice",
+        "hunter2",
+        "internal.corp",
+        "secret-billing",
+        "victim.corp",
+        "tok999",
+        "sec888",
+        "sess111",
+        "csrf222",
+        "auth333",
+        "cook444",
+        "cook555",
+        "quotedjwt666",
+        "quotedkey777",
+        "jsonjwt888",
+        "cHJveHk6cGFzcw",
+        "acme.corp",
+        "10.24.8.19",
+        "prod-db-01",
+        "2001:db8::",
+    ] {
+        assert!(
+            !out.contains(leaked),
+            "anonymized text leaked `{leaked}`:\n{out}"
+        );
+    }
+    assert!(out.contains("https://url_"));
+    assert!(out.contains("email_1@example.invalid:"));
+    assert!(out.contains("ip_1:"));
+}
+
+#[test]
+fn anonymizer_blocks_sensitive_values_in_metadata_tool_args_and_url_fields() {
+    let salt = SecretSalt::new(b"metadata-hardening-salt").expect("salt");
+    let mut cfg = AnonymizerConfig::with_salt(salt);
+    cfg.known_usernames.push("alice".to_owned());
+    let mut anon = SessionAnonymizer::new(cfg);
+
+    let record = json!({
+        "type": "assistant",
+        "role": "assistant",
+        "model": "anthropic/claude-sonnet-4-5",
+        "timestamp": "2026-12-20T10:00:00Z",
+        "input_tokens": 420,
+        "id": "https://alice:hunter2@corp.internal:8443/v1",
+        "provider": "alice@acme.corp",
+        "api": "10.24.8.19:5432",
+        "session_id": "ghp_1234567890abcdef1234567890abcdef",
+        "parentId": "sk-ant-api03-secretvalue123456",
+        "branch_id": "prod-db-01.internal.corp",
+        "status": "db.staging.mybank",
+        "version": "alice",
+        "output_tokens": "https://alice:hunter2@corp.internal/leaked",
+        "url": "https://alice:hunter2@corp.internal/api?token=xyz",
+        "arguments": {
+            "limit": "https://alice:hunter2@corp.internal/limit",
+            "offset": { "secret": "ghp_abcdef1234567890abcdef1234567890" },
+            "timeout": 30,
+            "start_line": "alice@acme.corp",
+            "end_line": 100
+        }
+    });
+
+    let anonymized = anon.anonymize_json_record(&record);
+    let encoded = serde_json::to_string(&anonymized).expect("encode");
+
+    // Legitimate metadata & numeric tool args preserved.
+    assert_eq!(anonymized["model"], "anthropic/claude-sonnet-4-5");
+    assert_eq!(anonymized["timestamp"], "2026-12-20T10:00:00Z");
+    assert_eq!(anonymized["input_tokens"], 420);
+    assert_eq!(anonymized["arguments"]["timeout"], 30);
+    assert_eq!(anonymized["arguments"]["end_line"], 100);
+
+    // `"url"` field is scrubbed as URL (`https://url_...`), not as a filesystem path.
+    let scrubbed_url = anonymized["url"].as_str().expect("url string");
+    assert!(
+        scrubbed_url.starts_with("https://url_"),
+        "expected URL pseudonym, got `{scrubbed_url}`"
+    );
+
+    // Zero sensitive values leak anywhere in the JSON output.
+    for leaked in [
+        "alice",
+        "hunter2",
+        "corp.internal",
+        "acme.corp",
+        "10.24.8.19",
+        "ghp_1234567890",
+        "ghp_abcdef",
+        "sk-ant-api03",
+        "prod-db-01",
+        "mybank",
+        "xyz",
+    ] {
+        assert!(
+            !encoded.contains(leaked),
+            "JSON output leaked `{leaked}`: {encoded}"
+        );
+    }
+}
+
+#[test]
+fn error_debug_and_redactor_scrub_signed_urls_quoted_bearer_without_corrupting_benign_words() {
+    let raw_err = SessionOpsError::Network(
+        "HTTPS request failed for https://alice:hunter2@objects.githubusercontent.com/asset?a=1&X-Amz-Signature=deadbeef99&token=tok12345 with \"Bearer quotedsecret77\" and 'Basic dXNlcjpwYXNz'"
+            .to_owned(),
+    );
+    let debug_text = format!("{raw_err:?}");
+    let display_text = format!("{raw_err}");
+
+    for rendered in [&debug_text, &display_text] {
+        for leaked in [
+            "alice:hunter2",
+            "hunter2",
+            "deadbeef99",
+            "tok12345",
+            "quotedsecret77",
+            "dXNlcjpwYXNz",
+        ] {
+            assert!(
+                !rendered.contains(leaked),
+                "error output leaked `{leaked}`: {rendered}"
+            );
+        }
+        assert!(rendered.contains("a=1"));
+        assert!(rendered.contains(REDACTED_SECRET_PLACEHOLDER));
+    }
+
+    // Benign words containing `sk-` must NOT be over-redacted.
+    let benign = redact_diagnostic_text("i/o warning: disk-full during task-notification");
+    assert_eq!(benign, "i/o warning: disk-full during task-notification");
+}
+
+#[test]
+fn archive_handles_prefix_truncation_session_id_rewrite_long_ids_blank_lines_and_symlink_parents() {
+    let temp_dir = TempDir::new().expect("tempdir");
+    let db_path = temp_dir.path().join("edge-tail.db");
+    let jsonl_path = temp_dir.path().join("live.jsonl");
+
+    let line_a = concat!(
+        r#"{"type":"user","uuid":"u1","sessionId":"sess-one","cwd":"/repo/a","timestamp":"2026-12-23T09:00:00Z","message":{"role":"user","content":"Initial alpha prefix message"}}"#,
+        "\n"
+    );
+    let long_uuid = "x".repeat(240);
+    let line_b = format!(
+        "{{\"type\":\"assistant\",\"uuid\":\"{long_uuid}\",\"parentUuid\":\"u1\",\"timestamp\":\"2026-12-23T09:01:00Z\",\"message\":{{\"role\":\"assistant\",\"content\":[{{\"type\":\"text\",\"text\":\"Appended beta ghost candidate\"}}]}}}}\n"
+    );
+
+    fs::write(&jsonl_path, line_a).expect("write line A");
+
+    {
+        let mut archive = TranscriptArchive::open(&db_path).expect("open archive");
+        let limits = ImportLimits::default();
+
+        // 1. Initial index.
+        let r1 = archive
+            .index_jsonl_file(ForeignSource::Claude, &jsonl_path, &limits)
+            .expect("initial pass");
+        assert_eq!(r1.messages_added, 1);
+
+        // 2. Append blank lines only -> must NOT fail with Parse error.
+        let mut blank_file = OpenOptions::new().append(true).open(&jsonl_path).unwrap();
+        blank_file.write_all(b"\n   \n").unwrap();
+        blank_file.flush().unwrap();
+        drop(blank_file);
+        let r_blank = archive
+            .index_jsonl_file(ForeignSource::Claude, &jsonl_path, &limits)
+            .expect("blank line append must succeed");
+        assert_eq!(r_blank.messages_added, 0);
+
+        // 3. Append line B with 240-byte UUID -> synthetic off-{offset}-{id} stays <= 256 bytes and
+        //    search_archive succeeds cleanly.
+        let mut append_file = OpenOptions::new().append(true).open(&jsonl_path).unwrap();
+        append_file.write_all(line_b.as_bytes()).unwrap();
+        append_file.flush().unwrap();
+        drop(append_file);
+        let r_append = archive
+            .index_jsonl_file(ForeignSource::Claude, &jsonl_path, &limits)
+            .expect("long-id append pass");
+        assert_eq!(r_append.messages_added, 1);
+        let beta_hits = archive
+            .search_archive(&ArchiveSearchQuery::new("beta"))
+            .expect("search_archive must handle bounded synthetic message ID");
+        assert_eq!(beta_hits.len(), 1);
+        assert!(beta_hits[0].message_id.as_str().len() <= 256);
+
+        // 4. Truncate file back to its EXACT initial prefix (line_a) -> must clear ghost message B!
+        fs::write(&jsonl_path, line_a).expect("truncate back to initial prefix");
+        let r_trunc = archive
+            .index_jsonl_file(ForeignSource::Claude, &jsonl_path, &limits)
+            .expect("truncate to initial prefix");
+        assert!(r_trunc.full_reindex);
+        assert_eq!(
+            archive
+                .search_archive(&ArchiveSearchQuery::new("beta"))
+                .expect("search after truncation")
+                .len(),
+            0,
+            "deleted ghost message must not survive truncation back to initial prefix"
+        );
+        assert_eq!(archive.stats().expect("stats").message_count, 1);
+
+        // 5. Rewrite file with a DIFFERENT session_id -> must not hit UNIQUE violation on file_path.
+        let new_session_line = concat!(
+            r#"{"type":"user","uuid":"u2","sessionId":"sess-two","cwd":"/repo/b","timestamp":"2026-12-23T11:00:00Z","message":{"role":"user","content":"Brand new gamma session"}}"#,
+            "\n"
+        );
+        // Make it shorter than `line_a` to trigger full reindex path directly.
+        assert!(new_session_line.len() < line_a.len());
+        fs::write(&jsonl_path, new_session_line).expect("rewrite with new session_id");
+        let r_new_sess = archive
+            .index_jsonl_file(ForeignSource::Claude, &jsonl_path, &limits)
+            .expect("rewrite with new session_id must not fail UNIQUE constraint");
+        assert!(r_new_sess.full_reindex);
+        assert_eq!(r_new_sess.session_id.as_str(), "sess-two");
+        assert_eq!(
+            archive
+                .search_archive(&ArchiveSearchQuery::new("alpha"))
+                .expect("old session cleared")
+                .len(),
+            0
+        );
+        assert_eq!(
+            archive
+                .search_archive(&ArchiveSearchQuery::new("gamma"))
+                .expect("new session indexed")
+                .len(),
+            1
+        );
+
+        // 6. Symlinked parent directory must be refused fail-closed.
+        #[cfg(unix)]
+        {
+            let real_dir = temp_dir.path().join("real-parent");
+            let nested = real_dir.join("nested");
+            fs::create_dir_all(&nested).expect("create nested");
+            fs::write(nested.join("sub.jsonl"), line_a).expect("write nested jsonl");
+            let sym_parent = temp_dir.path().join("sym-parent");
+            std::os::unix::fs::symlink(&real_dir, &sym_parent).expect("symlink parent");
+            let err = archive
+                .index_jsonl_file(
+                    ForeignSource::Claude,
+                    &sym_parent.join("nested").join("sub.jsonl"),
+                    &limits,
+                )
+                .expect_err("symlinked ancestor directory must be refused");
+            assert!(matches!(err, SessionOpsError::SecurityPolicy(_)));
+        }
+
+        archive.close().expect("close archive before tempdir drop");
+    }
+    drop(temp_dir);
+}
+
 fn build_sample_session(
     id: &str,
     cwd: &str,

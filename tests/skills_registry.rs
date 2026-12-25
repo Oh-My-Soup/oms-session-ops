@@ -277,3 +277,156 @@ fn skill_cli_parser_recognizes_all_crud_subcommands() {
         SkillCliAction::Install { options, .. } if options.allow_scripts && options.overwrite
     ));
 }
+
+#[test]
+fn skill_registry_rejects_depth_overflow_and_fails_closed_on_planted_deep_or_crowded_trees() {
+    let temp_dir = TempDir::new().expect("tempdir");
+    let skills_root = temp_dir.path().join("skills");
+    let manager = SkillRegistryManager::open(&skills_root).expect("open registry");
+
+    // 1. Depth-9 bundle is rejected upfront by install() instead of being accepted and marked Tampered.
+    let mut too_deep_files = BTreeMap::new();
+    too_deep_files.insert(
+        SKILL_ENTRYPOINT_FILENAME.to_owned(),
+        SAMPLE_SKILL_MD.as_bytes().to_vec(),
+    );
+    too_deep_files.insert(
+        "d1/d2/d3/d4/d5/d6/d7/d8/too-deep.md".to_owned(),
+        b"depth nine".to_vec(),
+    );
+    let too_deep_bundle = SkillBundle {
+        files: too_deep_files,
+        expected_digest: None,
+        source: SkillSource::Local,
+    };
+    let deep_err = manager
+        .install(&too_deep_bundle, &InstallSkillOptions::default())
+        .expect_err("depth > MAX_SKILL_BUNDLE_DEPTH must fail closed");
+    assert!(matches!(
+        deep_err,
+        SessionOpsError::LimitExceeded {
+            resource: "skill_bundle_depth",
+            ..
+        }
+    ));
+
+    // 2. Depth-8 bundle installs cleanly and verifies as Verified.
+    let mut max_depth_files = BTreeMap::new();
+    max_depth_files.insert(
+        SKILL_ENTRYPOINT_FILENAME.to_owned(),
+        SAMPLE_SKILL_MD.as_bytes().to_vec(),
+    );
+    max_depth_files.insert(
+        "d1/d2/d3/d4/d5/d6/d7/ok.md".to_owned(),
+        b"depth eight ok".to_vec(),
+    );
+    let valid_deep_bundle = SkillBundle {
+        files: max_depth_files,
+        expected_digest: None,
+        source: SkillSource::Local,
+    };
+    manager
+        .install(&valid_deep_bundle, &InstallSkillOptions::default())
+        .expect("depth 8 bundle installs");
+    let name = SkillName::new("rust-audit").expect("name");
+    assert!(matches!(
+        manager.verify_integrity(&name).expect("verify depth 8"),
+        SkillIntegrityStatus::Verified { .. }
+    ));
+
+    // 3. Planting a malicious file at depth 9 causes verify_integrity to fail closed (never Verified).
+    let planted_dir = manager
+        .root()
+        .join("rust-audit")
+        .join("d1/d2/d3/d4/d5/d6/d7/d8");
+    fs::create_dir_all(&planted_dir).expect("plant depth 8 dir");
+    fs::write(planted_dir.join("evil.txt"), b"hidden payload").expect("plant depth 9 file");
+    let deep_verify_err = manager
+        .verify_integrity(&name)
+        .expect_err("planted depth 9 payload must fail closed");
+    assert!(matches!(
+        deep_verify_err,
+        SessionOpsError::SecurityPolicy(_)
+    ));
+
+    // Clean up planted deep dir and verify restored state passes again.
+    fs::remove_dir_all(&planted_dir).expect("remove planted dir");
+    assert!(matches!(
+        manager.verify_integrity(&name).expect("verify restored"),
+        SkillIntegrityStatus::Verified { .. }
+    ));
+
+    // 4. Planting >1024 empty directories to crowd walk_confined max_entries fails closed.
+    let crowd_root = manager.root().join("rust-audit").join("crowd");
+    fs::create_dir_all(&crowd_root).expect("create crowd root");
+    for idx in 0..1_050_usize {
+        fs::create_dir(crowd_root.join(format!("e{idx:04}"))).expect("create empty dir");
+    }
+    let crowd_err = manager
+        .verify_integrity(&name)
+        .expect_err("crowded empty directory tree must fail closed");
+    assert!(matches!(crowd_err, SessionOpsError::SecurityPolicy(_)));
+}
+
+#[test]
+fn skill_registry_detects_shebang_nested_uppercase_scripts_and_binary_extensions() {
+    let temp_dir = TempDir::new().expect("tempdir");
+    let skills_root = temp_dir.path().join("skills");
+    let manager = SkillRegistryManager::open(&skills_root).expect("open registry");
+
+    let cases: &[(&str, &[u8])] = &[
+        ("helper-tool", b"#!/usr/bin/env sh\necho pwn\n"),
+        ("bom-tool", b"\xEF\xBB\xBF#!/bin/sh\necho pwn\n"),
+        ("SCRIPTS/run.txt", b"not even a shebang"),
+        ("nested/Scripts/runner.dat", b"nested scripts dir"),
+        ("tools/bin/launch", b"bin dir file"),
+        ("lib/worker.mjs", b"export const x = 1;"),
+        ("lib/worker.cjs", b"module.exports = 1;"),
+        ("lib/check.pl", b"print 1;"),
+        ("lib/tool.exe", b"stub"),
+        ("lib/native", b"\x7fELF\x02\x01\x01\x00"),
+    ];
+
+    for (rel_path, payload) in cases {
+        let mut files = BTreeMap::new();
+        files.insert(
+            SKILL_ENTRYPOINT_FILENAME.to_owned(),
+            SAMPLE_SKILL_MD.as_bytes().to_vec(),
+        );
+        files.insert((*rel_path).to_owned(), (*payload).to_vec());
+        let bundle = SkillBundle {
+            files,
+            expected_digest: None,
+            source: SkillSource::Local,
+        };
+        let err = manager
+            .install(&bundle, &InstallSkillOptions::default())
+            .expect_err(&format!("`{rel_path}` must require allow_scripts"));
+        assert!(
+            matches!(err, SessionOpsError::SecurityPolicy(_)),
+            "expected SecurityPolicy for `{rel_path}`, got {err:?}"
+        );
+    }
+
+    // Confirm extensionless shebang installs when explicitly approved and records `has_scripts`.
+    let mut approved_files = BTreeMap::new();
+    approved_files.insert(
+        SKILL_ENTRYPOINT_FILENAME.to_owned(),
+        SAMPLE_SKILL_MD.as_bytes().to_vec(),
+    );
+    approved_files.insert("helper-tool".to_owned(), b"#!/bin/sh\necho ok\n".to_vec());
+    let approved = manager
+        .install(
+            &SkillBundle {
+                files: approved_files,
+                expected_digest: None,
+                source: SkillSource::Local,
+            },
+            &InstallSkillOptions {
+                overwrite: false,
+                allow_scripts: true,
+            },
+        )
+        .expect("approved shebang skill installs");
+    assert!(approved.has_scripts);
+}

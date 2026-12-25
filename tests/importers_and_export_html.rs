@@ -398,3 +398,150 @@ fn html_export_escapes_xss_payloads_across_html_attributes_json_and_css() {
         .expect_err("export with injected CSS token must fail closed");
     assert!(matches!(export_err, SessionOpsError::SecurityPolicy(_)));
 }
+
+#[test]
+fn importers_handle_pretty_printed_json_duplicate_steps_user_request_newlines_and_multibyte_ids() {
+    // 1. Antigravity: leading newline without trailing newline in `<USER_REQUEST>` + duplicate
+    //    `step_index` entries must both be preserved.
+    let agy_pretty = r#"{
+  "entries": [
+    {
+      "step_index": 1,
+      "type": "USER_INPUT",
+      "source": "USER",
+      "created_at": "2026-12-22T12:00:00Z",
+      "conversation_id": "agy-pretty",
+      "content": "<USER_REQUEST>\nOnly leading newline"
+    },
+    {
+      "step_index": 2,
+      "type": "PLANNER_RESPONSE",
+      "source": "MODEL",
+      "status": "DONE",
+      "created_at": "2026-12-22T12:00:01Z",
+      "content": "First step 2 response"
+    },
+    {
+      "step_index": 2,
+      "type": "PLANNER_RESPONSE",
+      "source": "MODEL",
+      "status": "DONE",
+      "created_at": "2026-12-22T12:00:02Z",
+      "content": "Second duplicate step 2 response"
+    }
+  ]
+}"#;
+    // Close `<USER_REQUEST>` tag cleanly in the fixture.
+    let agy_pretty = agy_pretty.replace(
+        "Only leading newline",
+        "Only leading newline</USER_REQUEST>",
+    );
+
+    assert_eq!(
+        detect_foreign_source(&agy_pretty),
+        Some(ForeignSource::Antigravity)
+    );
+    let agy_session = import_session_from_str(
+        ForeignSource::Antigravity,
+        &agy_pretty,
+        &ImportLimits::default(),
+        &ImportMetadataHint::default(),
+    )
+    .expect("pretty-printed wrapped JSON must parse");
+    assert_eq!(agy_session.messages.len(), 3);
+    assert_eq!(agy_session.messages[0].plain_text(), "Only leading newline");
+    assert_eq!(
+        agy_session.messages[1].plain_text(),
+        "First step 2 response"
+    );
+    assert_eq!(
+        agy_session.messages[2].plain_text(),
+        "Second duplicate step 2 response"
+    );
+
+    // 2. Multiple concatenated multi-line pretty-printed JSON objects.
+    let concatenated_pretty = r#"{
+  "type": "user",
+  "uuid": "u-pretty-a",
+  "sessionId": "pretty-concat",
+  "timestamp": "2026-12-20T10:00:00Z",
+  "message": {
+    "role": "user",
+    "content": "First pretty record"
+  }
+}
+{
+  "type": "assistant",
+  "uuid": "a-pretty-b",
+  "parentUuid": "u-pretty-a",
+  "timestamp": "2026-12-20T10:00:01Z",
+  "message": {
+    "role": "assistant",
+    "content": [{ "type": "text", "text": "Second pretty record" }]
+  }
+}"#;
+    assert_eq!(
+        detect_foreign_source(concatenated_pretty),
+        Some(ForeignSource::Claude)
+    );
+    let pretty_claude = import_session_from_str(
+        ForeignSource::Claude,
+        concatenated_pretty,
+        &ImportLimits::default(),
+        &ImportMetadataHint::default(),
+    )
+    .expect("concatenated pretty-printed JSON objects must parse");
+    assert_eq!(pretty_claude.messages.len(), 2);
+
+    // 3. Multi-byte UTF-8 UUID > 256 bytes and space near truncation boundary + collision.
+    let multibyte_uuid = format!("{} {} tail", "🚀".repeat(48), "   ");
+    let claude_multibyte = format!(
+        "{}\n{}\n",
+        json!({
+            "type": "user",
+            "uuid": multibyte_uuid,
+            "sessionId": "utf8-id-sess",
+            "timestamp": "2026-12-20T10:00:00Z",
+            "message": { "role": "user", "content": "First turn" }
+        }),
+        json!({
+            "type": "user",
+            "uuid": multibyte_uuid,
+            "sessionId": "utf8-id-sess",
+            "timestamp": "2026-12-20T10:00:01Z",
+            "message": { "role": "user", "content": "Second turn" }
+        })
+    );
+    let mb_session = import_session_from_str(
+        ForeignSource::Claude,
+        &claude_multibyte,
+        &ImportLimits::default(),
+        &ImportMetadataHint::default(),
+    )
+    .expect("multibyte UUID with whitespace near truncation must import cleanly");
+    assert_eq!(mb_session.messages.len(), 2);
+    assert_ne!(mb_session.messages[0].id, mb_session.messages[1].id);
+    for msg in &mb_session.messages {
+        assert!(msg.id.as_str().len() <= 256);
+        assert_eq!(msg.id.as_str().trim(), msg.id.as_str());
+    }
+
+    // 4. import_session_from_path refuses symlinked parent/grandparent directories.
+    #[cfg(unix)]
+    {
+        let temp_dir = TempDir::new().expect("tempdir");
+        let real_parent = temp_dir.path().join("real");
+        let sub = real_parent.join("sub");
+        fs::create_dir_all(&sub).expect("create sub");
+        fs::write(sub.join("sample.jsonl"), CODEX_SAMPLE_JSONL).expect("write");
+        let sym_parent = temp_dir.path().join("sym-parent");
+        std::os::unix::fs::symlink(&real_parent, &sym_parent).expect("symlink parent");
+        let err = import_session_from_path(
+            ForeignSource::Codex,
+            &sym_parent.join("sub").join("sample.jsonl"),
+            &ImportLimits::default(),
+        )
+        .expect_err("symlinked parent directory must fail closed");
+        assert!(matches!(err, SessionOpsError::SecurityPolicy(_)));
+    }
+}
