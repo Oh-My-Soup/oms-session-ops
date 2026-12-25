@@ -545,3 +545,221 @@ fn importers_handle_pretty_printed_json_duplicate_steps_user_request_newlines_an
         assert!(matches!(err, SessionOpsError::SecurityPolicy(_)));
     }
 }
+
+#[test]
+fn html_export_excludes_thinking_and_subagent_traces_from_embedded_json_when_disabled() {
+    let branch_id = ImportedBranchId::new("main").expect("branch id");
+    let msg_id = ImportedMessageId::new("msg-main").expect("msg id");
+    let sub_msg_id = ImportedMessageId::new("msg-sub").expect("sub msg id");
+    let session = ImportedSession {
+        id: ImportedSessionId::new("sess-filter").expect("session id"),
+        source: ForeignSource::Claude,
+        title: Some("Filtering Test".to_owned()),
+        cwd: Some("/workspace/app".to_owned()),
+        created_at_ms: 1_760_000_000_000,
+        modified_at_ms: 1_760_000_005_000,
+        forked_from: None,
+        messages: vec![ImportedMessage {
+            id: msg_id.clone(),
+            parent_id: None,
+            branch_id: branch_id.clone(),
+            role: MessageRole::Assistant,
+            timestamp_ms: 1_760_000_001_000,
+            model: Some("claude-sonnet-4-5".to_owned()),
+            stop_reason: Some("stop".to_owned()),
+            blocks: vec![
+                MessageContentBlock::Thinking {
+                    thinking: "EXCLUDED_MAIN_THINKING_SENTINEL".to_owned(),
+                },
+                MessageContentBlock::Text {
+                    text: "VISIBLE_MAIN_ANSWER_SENTINEL".to_owned(),
+                },
+            ],
+            usage: None,
+            is_meta: false,
+            error_message: None,
+        }],
+        branches: vec![ImportedBranch {
+            id: branch_id.clone(),
+            name: "main".to_owned(),
+            fork_from_message_id: None,
+            head_message_id: Some(msg_id.clone()),
+            message_count: 1,
+        }],
+        active_branch_id: branch_id.clone(),
+        subagent_traces: vec![SubagentTrace {
+            trace_id: "trace-secret-sentinel".to_owned(),
+            agent_name: "ExcludedSubagentName".to_owned(),
+            parent_message_id: Some(msg_id),
+            started_at_ms: 1_760_000_002_000,
+            finished_at_ms: Some(1_760_000_004_000),
+            status: "completed".to_owned(),
+            summary: Some("EXCLUDED_SUBAGENT_SUMMARY_SENTINEL".to_owned()),
+            messages: vec![ImportedMessage {
+                id: sub_msg_id,
+                parent_id: None,
+                branch_id,
+                role: MessageRole::Assistant,
+                timestamp_ms: 1_760_000_003_000,
+                model: None,
+                stop_reason: None,
+                blocks: vec![
+                    MessageContentBlock::Thinking {
+                        thinking: "EXCLUDED_SUBAGENT_THINKING_SENTINEL".to_owned(),
+                    },
+                    MessageContentBlock::Text {
+                        text: "VISIBLE_SUBAGENT_BODY_SENTINEL".to_owned(),
+                    },
+                ],
+                usage: None,
+                is_meta: false,
+                error_message: None,
+            }],
+        }],
+        warnings: Vec::new(),
+    };
+
+    let extract_embedded_session = |html: &str| -> ImportedSession {
+        let (_, tail) = html
+            .split_once("<script id=\"oms-session-data\" type=\"application/json\">")
+            .expect("embedded JSON script tag");
+        let (json_str, _) = tail.split_once("</script>").expect("closing script tag");
+        serde_json::from_str(json_str).expect("embedded JSON deserializes")
+    };
+
+    // Exclude thinking blocks while keeping subagent traces.
+    let no_thinking_html = export_session_to_html(
+        &session,
+        &HtmlExportOptions {
+            include_thinking: false,
+            include_subagent_traces: true,
+            ..HtmlExportOptions::default()
+        },
+    )
+    .expect("export without thinking");
+    assert!(!no_thinking_html.contains("EXCLUDED_MAIN_THINKING_SENTINEL"));
+    assert!(!no_thinking_html.contains("EXCLUDED_SUBAGENT_THINKING_SENTINEL"));
+    assert!(no_thinking_html.contains("VISIBLE_MAIN_ANSWER_SENTINEL"));
+    assert!(no_thinking_html.contains("VISIBLE_SUBAGENT_BODY_SENTINEL"));
+    let embedded_no_thinking = extract_embedded_session(&no_thinking_html);
+    assert!(
+        embedded_no_thinking.messages[0]
+            .blocks
+            .iter()
+            .all(|block| !matches!(block, MessageContentBlock::Thinking { .. }))
+    );
+    assert!(
+        embedded_no_thinking.subagent_traces[0].messages[0]
+            .blocks
+            .iter()
+            .all(|block| !matches!(block, MessageContentBlock::Thinking { .. }))
+    );
+
+    // Keep thinking blocks while excluding subagent traces.
+    let no_traces_html = export_session_to_html(
+        &session,
+        &HtmlExportOptions {
+            include_thinking: true,
+            include_subagent_traces: false,
+            ..HtmlExportOptions::default()
+        },
+    )
+    .expect("export without subagent traces");
+    assert!(no_traces_html.contains("EXCLUDED_MAIN_THINKING_SENTINEL"));
+    for leaked in [
+        "trace-secret-sentinel",
+        "ExcludedSubagentName",
+        "EXCLUDED_SUBAGENT_SUMMARY_SENTINEL",
+        "EXCLUDED_SUBAGENT_THINKING_SENTINEL",
+        "VISIBLE_SUBAGENT_BODY_SENTINEL",
+    ] {
+        assert!(
+            !no_traces_html.contains(leaked),
+            "excluded subagent trace leaked `{leaked}` into HTML"
+        );
+    }
+    let embedded_no_traces = extract_embedded_session(&no_traces_html);
+    assert_eq!(embedded_no_traces.subagent_traces.len(), 0);
+
+    // Exclude both thinking blocks and subagent traces.
+    let stripped_html = export_session_to_html(
+        &session,
+        &HtmlExportOptions {
+            include_thinking: false,
+            include_subagent_traces: false,
+            ..HtmlExportOptions::default()
+        },
+    )
+    .expect("export with both excluded");
+    assert!(!stripped_html.contains("EXCLUDED_MAIN_THINKING_SENTINEL"));
+    assert!(!stripped_html.contains("EXCLUDED_SUBAGENT_SUMMARY_SENTINEL"));
+    assert!(stripped_html.contains("VISIBLE_MAIN_ANSWER_SENTINEL"));
+}
+
+#[test]
+fn css_token_validator_rejects_external_resource_functions_urls_and_unbalanced_delimiters() {
+    let rejected_values = [
+        "image-set(\"https://evil.example/leak.png\" 1x)",
+        "image-set(\"relative.png\" 1x)",
+        "-webkit-image-set(\"https://evil.example/leak.png\" 1x)",
+        "-webkit-image-set(\"relative.png\" 1x)",
+        "src(\"https://evil.example/font.woff2\")",
+        "src(\"relative.woff2\")",
+        "image(\"relative.png\")",
+        "cross-fade(50% \"a.png\", \"b.png\")",
+        "https://evil.example/leak.png",
+        "http://evil.example/leak.png",
+        "//evil.example/leak.png",
+        "data:image/svg+xml,<svg/>",
+        "\"unclosed double quote",
+        "'unclosed single quote",
+        "ui-monospace, \"SF Mono",
+        "rgba(255, 0, 0, 0.5",
+        "rgba(255, 0, 0, 0.5))",
+        "@charset \"utf-8\"",
+        "custom-loader(foo)",
+    ];
+
+    for bad_value in rejected_values {
+        let Err(err) = validate_css_token_value("--bg", bad_value) else {
+            panic!("CSS token `{bad_value}` must fail closed");
+        };
+        assert!(
+            matches!(err, SessionOpsError::SecurityPolicy(_)),
+            "expected SecurityPolicy for `{bad_value}`, got {err:?}"
+        );
+    }
+
+    let allowed_values = [
+        "#000000",
+        "rgba(237, 74, 191, 0.14)",
+        "oklch(0.7 0.15 320 / 0.8)",
+        "color-mix(in srgb, #f068c8 40%, transparent)",
+        "ui-monospace, 'JetBrains Mono', \"SF Mono\", monospace",
+        "linear-gradient(135deg, #111111, #222222)",
+    ];
+    for good_value in allowed_values {
+        validate_css_token_value("--accent", good_value)
+            .unwrap_or_else(|err| panic!("legitimate CSS token `{good_value}` must pass: {err}"));
+    }
+
+    // Confirm export_session_to_html rejects hostile CSS token values end-to-end.
+    let session = import_session_from_str(
+        ForeignSource::Claude,
+        CLAUDE_SAMPLE_JSONL,
+        &ImportLimits::default(),
+        &ImportMetadataHint::default(),
+    )
+    .expect("import");
+    let mut bad_light = ThemeTokens::oms_light();
+    bad_light.bg = "image-set(\"https://evil.example/leak.png\" 1x)".to_owned();
+    let export_err = export_session_to_html(
+        &session,
+        &HtmlExportOptions {
+            light_tokens: bad_light,
+            ..HtmlExportOptions::default()
+        },
+    )
+    .expect_err("export with image-set CSS token must fail closed");
+    assert!(matches!(export_err, SessionOpsError::SecurityPolicy(_)));
+}

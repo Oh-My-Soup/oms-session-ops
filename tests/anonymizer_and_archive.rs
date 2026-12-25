@@ -11,7 +11,7 @@ use oms_session_ops::{
     HtmlExportOptions, ImportLimits, ImportMetadataHint, ImportedBranch, ImportedBranchId,
     ImportedMessage, ImportedMessageId, ImportedSession, ImportedSessionId,
     MAX_ERROR_DIAGNOSTIC_BYTES, MessageContentBlock, MessageRole, PseudonymStyle,
-    REDACTED_SECRET_PLACEHOLDER, SecretSalt, SessionAnonymizer, SessionOpsError,
+    REDACTED_SECRET_PLACEHOLDER, SecretSalt, SessionAnonymizer, SessionOpsError, SubagentTrace,
     TextAnonymizePolicy, TranscriptArchive, export_session_to_html, import_session_from_str,
     parse_dump_command, redact_diagnostic_text,
 };
@@ -701,6 +701,498 @@ fn archive_handles_prefix_truncation_session_id_rewrite_long_ids_blank_lines_and
         archive.close().expect("close archive before tempdir drop");
     }
     drop(temp_dir);
+}
+
+#[test]
+fn archive_open_refuses_dangling_symlinks_fifos_and_symlinked_sqlite_sidecars_and_preserves_locks()
+{
+    let temp_dir = TempDir::new().expect("tempdir");
+
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+
+        // Dangling symlink at `db_path` must fail closed without creating the target file.
+        let dangling_target = temp_dir.path().join("must-never-be-created.db");
+        let dangling_link = temp_dir.path().join("dangling.db");
+        std::os::unix::fs::symlink(&dangling_target, &dangling_link)
+            .expect("create dangling db symlink");
+        let dangling_err = TranscriptArchive::open(&dangling_link)
+            .expect_err("dangling symlink db_path must fail closed");
+        assert!(matches!(dangling_err, SessionOpsError::SecurityPolicy(_)));
+        assert!(
+            !dangling_target.exists(),
+            "opening a dangling symlink must never create its target"
+        );
+
+        // Direct FIFO and symlink-to-FIFO at `db_path` must fail closed immediately without
+        // blocking on open().
+        let fifo_path = temp_dir.path().join("archive-fifo.db");
+        if std::process::Command::new("mkfifo")
+            .arg(&fifo_path)
+            .status()
+            .is_ok_and(|status| status.success())
+        {
+            let fifo_err = TranscriptArchive::open(&fifo_path)
+                .expect_err("FIFO at db_path must fail closed without blocking");
+            assert!(matches!(fifo_err, SessionOpsError::SecurityPolicy(_)));
+
+            let fifo_link = temp_dir.path().join("fifo-link.db");
+            std::os::unix::fs::symlink(&fifo_path, &fifo_link).expect("create symlink to FIFO");
+            let fifo_link_err = TranscriptArchive::open(&fifo_link)
+                .expect_err("symlink to FIFO at db_path must fail closed without blocking");
+            assert!(matches!(fifo_link_err, SessionOpsError::SecurityPolicy(_)));
+        }
+
+        // Symlinked SQLite sidecars (`-wal`, `-shm`, `-journal`), both dangling and pointing to
+        // existing files, must fail closed before SQLite opens or enables WAL mode.
+        for suffix in ["-wal", "-shm", "-journal"] {
+            let db_path = temp_dir
+                .path()
+                .join(format!("sidecar-dangling-{suffix}.db"));
+            let target = temp_dir.path().join(format!("sidecar-target-{suffix}"));
+            let mut sidecar = db_path.as_os_str().to_os_string();
+            sidecar.push(suffix);
+            std::os::unix::fs::symlink(&target, &sidecar).expect("create dangling sidecar symlink");
+            let err = TranscriptArchive::open(&db_path)
+                .expect_err("dangling symlinked sidecar must fail closed");
+            assert!(
+                matches!(err, SessionOpsError::SecurityPolicy(_)),
+                "expected SecurityPolicy for dangling `{suffix}` sidecar, got {err:?}"
+            );
+            assert!(
+                !target.exists(),
+                "dangling `{suffix}` sidecar target must never be created"
+            );
+
+            let live_db = temp_dir.path().join(format!("sidecar-live-{suffix}.db"));
+            let live_target = temp_dir.path().join(format!("live-target-{suffix}"));
+            fs::write(&live_target, b"untouched-sentinel").expect("seed live target");
+            let mut live_sidecar = live_db.as_os_str().to_os_string();
+            live_sidecar.push(suffix);
+            std::os::unix::fs::symlink(&live_target, &live_sidecar)
+                .expect("create live sidecar symlink");
+            let live_err = TranscriptArchive::open(&live_db)
+                .expect_err("live symlinked sidecar must fail closed");
+            assert!(
+                matches!(live_err, SessionOpsError::SecurityPolicy(_)),
+                "expected SecurityPolicy for live `{suffix}` sidecar, got {live_err:?}"
+            );
+            assert_eq!(
+                fs::read(&live_target).expect("read sentinel"),
+                b"untouched-sentinel",
+                "symlinked `{suffix}` sidecar target must remain untouched"
+            );
+        }
+
+        // Symlinked ancestor directory above `db_path` must fail closed before creating dirs.
+        let real_parent = temp_dir.path().join("real-db-parent");
+        fs::create_dir(&real_parent).expect("create real parent");
+        let sym_parent = temp_dir.path().join("sym-db-parent");
+        std::os::unix::fs::symlink(&real_parent, &sym_parent).expect("create parent symlink");
+        let nested_under_sym = sym_parent.join("nested").join("transcripts.db");
+        let anc_err = TranscriptArchive::open(&nested_under_sym)
+            .expect_err("symlinked ancestor directory must fail closed");
+        assert!(matches!(anc_err, SessionOpsError::SecurityPolicy(_)));
+        assert!(!real_parent.join("nested").exists());
+
+        // Existing DB and sidecar files are tightened to owner-only 0600 permissions.
+        let perm_db = temp_dir.path().join("tighten-perms.db");
+        {
+            let archive = TranscriptArchive::open(&perm_db).expect("initial open");
+            archive.close().expect("close");
+        }
+        fs::set_permissions(&perm_db, fs::Permissions::from_mode(0o644)).expect("loosen db mode");
+        let mut wal_name = perm_db.as_os_str().to_os_string();
+        wal_name.push("-wal");
+        let wal_path = std::path::PathBuf::from(wal_name);
+        fs::write(&wal_path, b"").expect("seed wal file");
+        fs::set_permissions(&wal_path, fs::Permissions::from_mode(0o644)).expect("loosen wal mode");
+        {
+            let archive = TranscriptArchive::open(&perm_db).expect("reopen tightened db");
+            let db_mode = fs::symlink_metadata(&perm_db)
+                .expect("db meta")
+                .permissions()
+                .mode()
+                & 0o777;
+            assert_eq!(db_mode, 0o600);
+            if let Ok(wal_meta) = fs::symlink_metadata(&wal_path) {
+                assert_eq!(wal_meta.permissions().mode() & 0o777, 0o600);
+            }
+            archive.close().expect("close");
+        }
+    }
+
+    // Opening an existing archive must NOT drop POSIX fcntl locks held by another in-process
+    // SQLite connection on the same database file.
+    let lock_db = temp_dir.path().join("lock-preserve.db");
+    {
+        let initial = TranscriptArchive::open(&lock_db).expect("initialize lock db");
+        initial.close().expect("close initial");
+    }
+    {
+        let holder = rusqlite::Connection::open(&lock_db).expect("open lock holder");
+        holder
+            .execute_batch(
+                "PRAGMA busy_timeout = 0;
+                 BEGIN IMMEDIATE;
+                 INSERT OR REPLACE INTO meta (key, value) VALUES ('lock_probe', 'held');",
+            )
+            .expect("acquire WAL write lock");
+
+        let reopened = TranscriptArchive::open(&lock_db)
+            .expect("reopening WAL archive while another connection holds write lock must succeed");
+
+        let contender = rusqlite::Connection::open(&lock_db).expect("open lock contender");
+        contender
+            .execute_batch("PRAGMA busy_timeout = 0;")
+            .expect("set zero busy timeout");
+        let contender_err = contender
+            .execute_batch("BEGIN IMMEDIATE;")
+            .expect_err("holder write lock must still be active after TranscriptArchive::open");
+        assert!(
+            matches!(
+                contender_err.sqlite_error_code(),
+                Some(rusqlite::ErrorCode::DatabaseBusy | rusqlite::ErrorCode::DatabaseLocked)
+            ),
+            "expected SQLITE_BUSY/LOCKED proving POSIX lock survived open, got {contender_err:?}"
+        );
+
+        holder.execute_batch("COMMIT;").expect("commit holder");
+        contender.close().expect("close contender");
+        holder.close().expect("close holder");
+        reopened.close().expect("close reopened archive");
+    }
+    drop(temp_dir);
+}
+
+#[test]
+fn anonymizer_scrubs_sensitive_tool_argument_keys_and_header_maps_in_scrub_pii_mode() {
+    let salt = SecretSalt::new(b"tool-arg-secret-keys-salt").expect("salt");
+    let cfg = AnonymizerConfig::with_salt(salt);
+    assert_eq!(cfg.text_policy, TextAnonymizePolicy::ScrubPii);
+
+    let tool_args = json!({
+        "password": "unprefixed-raw-password-val",
+        "api_key": "unprefixed-raw-apikey-val",
+        "token": "unprefixed-raw-token-val",
+        "client_secret": "unprefixed-raw-client-secret",
+        "headers": {
+            "X-Api-Key": "unprefixed-header-apikey",
+            "Cookie": "sid=rawcookie111; csrf=rawcsrf222",
+            "Set-Cookie": "auth=rawsetcookie333; HttpOnly",
+            "Authorization": "Bearer rawbearer444",
+            "Proxy-Authorization": "Basic cmF3cHJveHk6cGFzcw=="
+        },
+        "header_entries": [
+            { "name": "X-Api-Key", "value": "pair-header-apikey-555" },
+            { "header": "Authorization", "val": "Bearer pair-header-jwt-666" }
+        ],
+        "timeout": 30,
+        "retries": 3
+    });
+
+    let branch_id = ImportedBranchId::new("main").expect("branch id");
+    let msg_id = ImportedMessageId::new("m-tool").expect("msg id");
+    let session = ImportedSession {
+        id: ImportedSessionId::new("sess-tool-secrets").expect("session id"),
+        source: ForeignSource::Claude,
+        title: Some("HTTP Tool Call".to_owned()),
+        cwd: Some("/home/alice/app".to_owned()),
+        created_at_ms: 1_760_000_000_000,
+        modified_at_ms: 1_760_000_001_000,
+        forked_from: None,
+        messages: vec![ImportedMessage {
+            id: msg_id.clone(),
+            parent_id: None,
+            branch_id: branch_id.clone(),
+            role: MessageRole::Assistant,
+            timestamp_ms: 1_760_000_000_500,
+            model: Some("claude-sonnet-4-5".to_owned()),
+            stop_reason: Some("tool_use".to_owned()),
+            blocks: vec![MessageContentBlock::ToolUse {
+                call_id: "call_http_1".to_owned(),
+                name: "fetch".to_owned(),
+                arguments: tool_args.clone(),
+            }],
+            usage: None,
+            is_meta: false,
+            error_message: None,
+        }],
+        branches: vec![ImportedBranch {
+            id: branch_id.clone(),
+            name: "main".to_owned(),
+            fork_from_message_id: None,
+            head_message_id: Some(msg_id),
+            message_count: 1,
+        }],
+        active_branch_id: branch_id,
+        subagent_traces: Vec::new(),
+        warnings: Vec::new(),
+    };
+
+    let mut session_anon = SessionAnonymizer::new(cfg.clone());
+    let anon_session = session_anon.anonymize_session(&session);
+    let session_json = serde_json::to_string(&anon_session).expect("serialize session");
+
+    let mut record_anon = SessionAnonymizer::new(cfg);
+    let raw_record = json!({
+        "type": "tool_use",
+        "name": "fetch",
+        "arguments": tool_args
+    });
+    let anon_record = record_anon.anonymize_json_record(&raw_record);
+    let record_json = serde_json::to_string(&anon_record).expect("serialize record");
+
+    for rendered in [&session_json, &record_json] {
+        for leaked in [
+            "unprefixed-raw-password-val",
+            "unprefixed-raw-apikey-val",
+            "unprefixed-raw-token-val",
+            "unprefixed-raw-client-secret",
+            "unprefixed-header-apikey",
+            "rawcookie111",
+            "rawcsrf222",
+            "rawsetcookie333",
+            "rawbearer444",
+            "cmF3cHJveHk6cGFzcw==",
+            "pair-header-apikey-555",
+            "pair-header-jwt-666",
+        ] {
+            assert!(
+                !rendered.contains(leaked),
+                "tool arguments leaked `{leaked}`: {rendered}"
+            );
+        }
+        assert!(rendered.contains("secret_"));
+    }
+
+    assert_eq!(anon_record["arguments"]["timeout"], 30);
+    assert_eq!(anon_record["arguments"]["retries"], 3);
+    assert!(session_anon.stats().credentials_scrubbed >= 11);
+    assert!(record_anon.stats().credentials_scrubbed >= 11);
+}
+
+#[test]
+fn anonymizer_scrubs_session_message_branch_tool_and_trace_metadata_fields() {
+    let salt = SecretSalt::new(b"structured-metadata-scrub-salt").expect("salt");
+    let mut cfg = AnonymizerConfig::with_salt(salt);
+    cfg.known_usernames.push("alice".to_owned());
+    cfg.known_repos.push("secret-billing".to_owned());
+
+    let branch_id = ImportedBranchId::new("prod-db-01.internal.corp").expect("branch id");
+    let msg1_id =
+        ImportedMessageId::new("https://alice:hunter2@corp.internal/msg/1").expect("msg1 id");
+    let msg2_id = ImportedMessageId::new("ghp_1234567890abcdef1234567890abcdef").expect("msg2 id");
+    let shared_call_id = "https://alice:hunter2@corp.internal/call/42".to_owned();
+
+    let session = ImportedSession {
+        id: ImportedSessionId::new("alice@acme.corp").expect("session id"),
+        source: ForeignSource::Claude,
+        title: Some("Investigation".to_owned()),
+        cwd: Some("/home/alice/secret-billing".to_owned()),
+        created_at_ms: 1_760_000_000_000,
+        modified_at_ms: 1_760_000_005_000,
+        forked_from: Some("parent-sess-alice".to_owned()),
+        messages: vec![
+            ImportedMessage {
+                id: msg1_id.clone(),
+                parent_id: None,
+                branch_id: branch_id.clone(),
+                role: MessageRole::Assistant,
+                timestamp_ms: 1_760_000_001_000,
+                model: Some("https://alice:hunter2@corp.internal/model-v1".to_owned()),
+                stop_reason: Some("sk-ant-api03-stopsecret12345".to_owned()),
+                blocks: vec![
+                    MessageContentBlock::ToolUse {
+                        call_id: shared_call_id.clone(),
+                        name: "read".to_owned(),
+                        arguments: json!({ "path": "/home/alice/secret-billing/src/main.rs" }),
+                    },
+                    MessageContentBlock::Attachment {
+                        mime_type: "https://alice:hunter2@corp.internal/mime".to_owned(),
+                        description: Some("diagram".to_owned()),
+                        byte_len: 128,
+                    },
+                ],
+                usage: None,
+                is_meta: false,
+                error_message: None,
+            },
+            ImportedMessage {
+                id: msg2_id.clone(),
+                parent_id: Some(msg1_id.clone()),
+                branch_id: branch_id.clone(),
+                role: MessageRole::ToolResult,
+                timestamp_ms: 1_760_000_002_000,
+                model: Some("10.24.8.19/private-model".to_owned()),
+                stop_reason: Some("stop".to_owned()),
+                blocks: vec![MessageContentBlock::ToolResult {
+                    call_id: shared_call_id,
+                    tool_name: "read".to_owned(),
+                    output: "ok".to_owned(),
+                    is_error: false,
+                }],
+                usage: None,
+                is_meta: false,
+                error_message: None,
+            },
+        ],
+        branches: vec![ImportedBranch {
+            id: branch_id.clone(),
+            name: "feature/https://alice:hunter2@corp.internal/secret-billing".to_owned(),
+            fork_from_message_id: Some(msg1_id.clone()),
+            head_message_id: Some(msg2_id),
+            message_count: 2,
+        }],
+        active_branch_id: branch_id,
+        subagent_traces: vec![SubagentTrace {
+            trace_id: "db.staging.mybank".to_owned(),
+            agent_name: "alice-auditor".to_owned(),
+            parent_message_id: Some(msg1_id),
+            started_at_ms: 1_760_000_002_000,
+            finished_at_ms: Some(1_760_000_004_000),
+            status: "failed-on-prod-db-01.internal.corp".to_owned(),
+            summary: Some("done".to_owned()),
+            messages: Vec::new(),
+        }],
+        warnings: Vec::new(),
+    };
+
+    let mut anon = SessionAnonymizer::new(cfg.clone());
+    let sanitized = anon.anonymize_session(&session);
+    let sanitized_json = serde_json::to_string(&sanitized).expect("encode sanitized");
+    let exported_html =
+        export_session_to_html(&sanitized, &HtmlExportOptions::default()).expect("export html");
+
+    for rendered in [&sanitized_json, &exported_html] {
+        for leaked in [
+            "alice",
+            "hunter2",
+            "acme.corp",
+            "corp.internal",
+            "prod-db-01",
+            "secret-billing",
+            "ghp_1234567890",
+            "sk-ant-api03",
+            "10.24.8.19",
+            "mybank",
+        ] {
+            assert!(
+                !rendered.contains(leaked),
+                "anonymized session/HTML leaked `{leaked}`"
+            );
+        }
+    }
+
+    // Referential links across messages, branches, tool calls, and traces stay consistent.
+    assert_eq!(
+        sanitized.messages[1].parent_id,
+        Some(sanitized.messages[0].id.clone())
+    );
+    assert_eq!(sanitized.messages[0].branch_id, sanitized.active_branch_id);
+    assert_eq!(sanitized.branches[0].id, sanitized.active_branch_id);
+    assert_eq!(
+        sanitized.branches[0].fork_from_message_id,
+        Some(sanitized.messages[0].id.clone())
+    );
+    assert_eq!(
+        sanitized.branches[0].head_message_id,
+        Some(sanitized.messages[1].id.clone())
+    );
+    assert_eq!(
+        sanitized.subagent_traces[0].parent_message_id,
+        Some(sanitized.messages[0].id.clone())
+    );
+    let use_call_id = match &sanitized.messages[0].blocks[0] {
+        MessageContentBlock::ToolUse { call_id, .. } => call_id.as_str(),
+        other => panic!("expected ToolUse, got {other:?}"),
+    };
+    let result_call_id = match &sanitized.messages[1].blocks[0] {
+        MessageContentBlock::ToolResult { call_id, .. } => call_id.as_str(),
+        other => panic!("expected ToolResult, got {other:?}"),
+    };
+    assert_eq!(use_call_id, result_call_id);
+
+    // Safe metadata identifiers remain preserved verbatim.
+    let mut safe_anon = SessionAnonymizer::new(cfg);
+    let mut safe_session = build_sample_session(
+        "sess-clean-1",
+        "/home/bob/work",
+        "Clean",
+        1_760_000_000_000,
+        "hi",
+        "hello",
+    );
+    safe_session.messages[1]
+        .blocks
+        .push(MessageContentBlock::Attachment {
+            mime_type: "image/png".to_owned(),
+            description: None,
+            byte_len: 16,
+        });
+    let safe_out = safe_anon.anonymize_session(&safe_session);
+    assert_eq!(safe_out.id.as_str(), "sess-clean-1");
+    assert_eq!(safe_out.active_branch_id.as_str(), "main");
+    assert_eq!(safe_out.branches[0].name, "main");
+    assert_eq!(safe_out.messages[1].model.as_deref(), Some("gpt-5.2-codex"));
+    assert_eq!(safe_out.messages[1].stop_reason.as_deref(), Some("stop"));
+    assert!(matches!(
+        &safe_out.messages[1].blocks[1],
+        MessageContentBlock::Attachment { mime_type, .. } if mime_type == "image/png"
+    ));
+}
+
+#[test]
+fn anonymizer_scrubs_compact_json_sensitive_headers_and_secrets_in_free_text() {
+    let salt = SecretSalt::new(b"compact-json-headers-salt").expect("salt");
+    let mut anon = SessionAnonymizer::new(AnonymizerConfig::with_salt(salt));
+
+    let payload = concat!(
+        "{\"X-Api-Key\":\"rawkey999\"}\n",
+        "{\"Authorization\":\"Bearer secretjwt123\"}\n",
+        "{\"Authorization\":\"Basic dXNlcjpwYXNz\"}\n",
+        "{\"Proxy-Authorization\":\"Basic cHJveHk6c2VjcmV0\"}\n",
+        "{\"Cookie\":\"sid=abc123\"}\n",
+        "{\"Cookie\":\"sid=cook111; csrf=cook222\"}\n",
+        "{\"Set-Cookie\":\"session=setcook333; HttpOnly\"}\n",
+        "{'X-Api-Key':'singlequotedkey444'}\n",
+        "{\"foo\":\"bar\",\"X-Api-Key\":\"multikey555\",\"Authorization\":\"Bearer multijwt666\",\"Cookie\":\"sid=multicook777\",\"next\":\"keepme\"}\n",
+        "{\"headers\":{\"X-Api-Key\":\"nestedkey888\",\"Authorization\":\"Bearer nestedjwt999\"}}\n",
+        "{\"password\":\"compactpass101\",\"url\":\"https://alice:hunter2@corp.internal/api\"}"
+    );
+
+    let scrubbed = anon.anonymize_text(payload);
+    for leaked in [
+        "rawkey999",
+        "secretjwt123",
+        "dXNlcjpwYXNz",
+        "cHJveHk6c2VjcmV0",
+        "sid=abc123",
+        "cook111",
+        "cook222",
+        "setcook333",
+        "singlequotedkey444",
+        "multikey555",
+        "multijwt666",
+        "multicook777",
+        "nestedkey888",
+        "nestedjwt999",
+        "compactpass101",
+        "alice",
+        "hunter2",
+        "corp.internal",
+    ] {
+        assert!(
+            !scrubbed.contains(leaked),
+            "compact JSON free text leaked `{leaked}`:\n{scrubbed}"
+        );
+    }
+
+    assert!(scrubbed.contains("\"foo\":\"bar\""));
+    assert!(scrubbed.contains("\"next\":\"keepme\""));
+    assert!(scrubbed.contains("secret_"));
+    assert!(scrubbed.contains("https://url_"));
 }
 
 fn build_sample_session(

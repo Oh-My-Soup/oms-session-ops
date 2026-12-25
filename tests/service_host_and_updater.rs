@@ -866,29 +866,159 @@ fn updater_ownership_preserves_path_roots_handles_windows_case_and_resolves_rela
 
 #[test]
 fn updater_applies_verified_binary_update_to_bare_relative_target_filename() {
-    struct RestoreCwd(PathBuf);
-    impl Drop for RestoreCwd {
-        fn drop(&mut self) {
-            drop(std::env::set_current_dir(&self.0));
-        }
+    const CHILD_ENV: &str = "OMS_TEST_BARE_RELATIVE_UPDATE_CHILD";
+    const FRESH_PAYLOAD: &[u8] = b"new-bare-binary-payload";
+
+    if std::env::var_os(CHILD_ENV).is_some() {
+        let bare_target = Path::new("oms-bare");
+        fs::write(bare_target, b"old-bare").expect("seed bare binary");
+        let digest = ContentDigest::sha256_of(FRESH_PAYLOAD);
+        let report = apply_verified_binary_update(
+            bare_target,
+            FRESH_PAYLOAD,
+            u64::try_from(FRESH_PAYLOAD.len()).unwrap(),
+            &digest,
+        )
+        .expect("bare relative target update must sync `.` instead of failing on empty parent");
+        assert_eq!(
+            report.bytes_written,
+            u64::try_from(FRESH_PAYLOAD.len()).unwrap()
+        );
+        assert_eq!(fs::read(bare_target).expect("read updated"), FRESH_PAYLOAD);
+        return;
     }
 
     let temp_dir = TempDir::new().expect("tempdir");
-    let orig_cwd = std::env::current_dir().expect("cwd");
-    let _guard = RestoreCwd(orig_cwd);
-    std::env::set_current_dir(temp_dir.path()).expect("chdir to tempdir");
+    let test_exe = std::env::current_exe().expect("current test executable");
+    let output = std::process::Command::new(test_exe)
+        .current_dir(temp_dir.path())
+        .env(CHILD_ENV, "1")
+        .args([
+            "--exact",
+            "updater_applies_verified_binary_update_to_bare_relative_target_filename",
+            "--nocapture",
+        ])
+        .output()
+        .expect("spawn isolated bare-relative update subprocess");
+    assert!(
+        output.status.success(),
+        "isolated bare-relative update child failed:\nstdout: {}\nstderr: {}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert_eq!(
+        fs::read(temp_dir.path().join("oms-bare")).expect("read updated bare file"),
+        FRESH_PAYLOAD
+    );
+}
 
-    let bare_target = Path::new("oms-bare");
-    fs::write(bare_target, b"old-bare").expect("seed bare binary");
-    let fresh = b"new-bare-binary-payload";
-    let digest = ContentDigest::sha256_of(fresh);
-    let report = apply_verified_binary_update(
-        bare_target,
-        fresh,
-        u64::try_from(fresh.len()).unwrap(),
-        &digest,
-    )
-    .expect("bare relative target update must sync `.` instead of failing on empty parent");
-    assert_eq!(report.bytes_written, u64::try_from(fresh.len()).unwrap());
-    assert_eq!(fs::read(bare_target).expect("read updated"), fresh);
+#[test]
+fn updater_refuses_symlinked_grandparent_and_ancestor_directories() {
+    #[cfg(unix)]
+    {
+        let temp_dir = TempDir::new().expect("tempdir");
+        let real_root = temp_dir.path().join("real-root");
+        let nested_bin = real_root.join("level-one").join("bin");
+        fs::create_dir_all(&nested_bin).expect("create nested bin dir");
+        let real_binary = nested_bin.join("oms");
+        fs::write(&real_binary, b"original-untouched-binary").expect("seed original binary");
+
+        let sym_grandparent = temp_dir.path().join("sym-grandparent");
+        std::os::unix::fs::symlink(&real_root, &sym_grandparent)
+            .expect("create symlinked grandparent");
+
+        let fresh = b"verified-new-binary-payload";
+        let digest = ContentDigest::sha256_of(fresh);
+        let via_grandparent = sym_grandparent.join("level-one").join("bin").join("oms");
+        let err = apply_verified_binary_update(
+            &via_grandparent,
+            fresh,
+            u64::try_from(fresh.len()).unwrap(),
+            &digest,
+        )
+        .expect_err("atomic binary update through symlinked grandparent must fail closed");
+        assert!(matches!(err, SessionOpsError::SecurityPolicy(_)));
+        assert_eq!(
+            fs::read(&real_binary).expect("read original binary"),
+            b"original-untouched-binary",
+            "rejected update must leave original binary untouched"
+        );
+        let remaining_entries: Vec<_> = fs::read_dir(&nested_bin)
+            .expect("read bin dir")
+            .collect::<Result<Vec<_>, _>>()
+            .expect("dir entries");
+        assert_eq!(
+            remaining_entries.len(),
+            1,
+            "rejected update must not leave temporary files behind"
+        );
+    }
+}
+
+#[test]
+fn service_manifest_debug_redacts_all_sensitive_env_keys_urls_and_inline_tokens() {
+    let mut manifest = sample_service_manifest();
+    manifest.environment.insert(
+        "OMS_PRIVATE_KEY".to_owned(),
+        "raw-private-key-material".to_owned(),
+    );
+    manifest.environment.insert(
+        "AWS_ACCESS_KEY_ID".to_owned(),
+        "raw-access-key-value".to_owned(),
+    );
+    manifest
+        .environment
+        .insert("SERVICE_APIKEY".to_owned(), "raw-apikey-value".to_owned());
+    manifest.environment.insert(
+        "DB_CREDENTIAL".to_owned(),
+        "raw-credential-value".to_owned(),
+    );
+    manifest.environment.insert(
+        "SESSION_COOKIE".to_owned(),
+        "sid=raw-cookie-value".to_owned(),
+    );
+    manifest.environment.insert(
+        "HTTPS_PROXY".to_owned(),
+        "https://proxyuser:proxypass99@proxy.internal:8080".to_owned(),
+    );
+    manifest.environment.insert(
+        "DATABASE_URL".to_owned(),
+        "postgres://dbadmin:dbpass88@db.internal:5432/oms?token=dbtok77".to_owned(),
+    );
+    manifest.environment.insert(
+        "CUSTOM_GITHUB".to_owned(),
+        "ghp_1234567890abcdef1234567890abcdef".to_owned(),
+    );
+    manifest.environment.insert(
+        "CUSTOM_OPENAI".to_owned(),
+        "sk-livevalue9876543210".to_owned(),
+    );
+    manifest
+        .environment
+        .insert("OMS_LOG_LEVEL".to_owned(), "info".to_owned());
+
+    let debug_str = format!("{manifest:?}");
+    for leaked in [
+        "raw-private-key-material",
+        "raw-access-key-value",
+        "raw-apikey-value",
+        "raw-credential-value",
+        "raw-cookie-value",
+        "proxyuser",
+        "proxypass99",
+        "dbadmin",
+        "dbpass88",
+        "dbtok77",
+        "ghp_1234567890",
+        "sk-livevalue9876543210",
+    ] {
+        assert!(
+            !debug_str.contains(leaked),
+            "ServiceManifest Debug leaked `{leaked}`:\n{debug_str}"
+        );
+    }
+
+    assert!(debug_str.contains("[REDACTED]"));
+    assert!(debug_str.contains("\"OMS_LOG_LEVEL\": \"info\""));
+    assert!(debug_str.contains("proxy.internal:8080"));
 }

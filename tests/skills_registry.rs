@@ -430,3 +430,211 @@ fn skill_registry_detects_shebang_nested_uppercase_scripts_and_binary_extensions
         .expect("approved shebang skill installs");
     assert!(approved.has_scripts);
 }
+
+#[test]
+fn skill_registry_rejects_case_collisions_prefix_conflicts_non_portable_names_and_registry_variants()
+ {
+    let temp_dir = TempDir::new().expect("tempdir");
+    let skills_root = temp_dir.path().join("skills");
+    let manager = SkillRegistryManager::open(&skills_root).expect("open registry");
+
+    // Case collision on `SKILL.md` vs `skill.md` must fail closed before writing anything.
+    let mut case_collision = BTreeMap::new();
+    case_collision.insert(
+        SKILL_ENTRYPOINT_FILENAME.to_owned(),
+        SAMPLE_SKILL_MD.as_bytes().to_vec(),
+    );
+    case_collision.insert("skill.md".to_owned(), b"spoofed lowercase skill".to_vec());
+    let case_err = manager
+        .install(
+            &SkillBundle {
+                files: case_collision,
+                expected_digest: None,
+                source: SkillSource::Local,
+            },
+            &InstallSkillOptions::default(),
+        )
+        .expect_err("SKILL.md + skill.md case collision must fail closed");
+    assert!(matches!(case_err, SessionOpsError::Confinement(_)));
+    assert!(!manager.root().join("rust-audit").exists());
+
+    // Directory component case collision (`docs/a.md` vs `Docs/b.md`) must fail closed.
+    let mut dir_case_collision = BTreeMap::new();
+    dir_case_collision.insert(
+        SKILL_ENTRYPOINT_FILENAME.to_owned(),
+        SAMPLE_SKILL_MD.as_bytes().to_vec(),
+    );
+    dir_case_collision.insert("docs/a.md".to_owned(), b"a".to_vec());
+    dir_case_collision.insert("Docs/b.md".to_owned(), b"b".to_vec());
+    assert!(
+        manager
+            .install(
+                &SkillBundle {
+                    files: dir_case_collision,
+                    expected_digest: None,
+                    source: SkillSource::Local,
+                },
+                &InstallSkillOptions::default(),
+            )
+            .is_err()
+    );
+
+    // File/directory prefix conflict (`docs` and `docs/readme.md`) must fail closed.
+    let mut prefix_conflict = BTreeMap::new();
+    prefix_conflict.insert(
+        SKILL_ENTRYPOINT_FILENAME.to_owned(),
+        SAMPLE_SKILL_MD.as_bytes().to_vec(),
+    );
+    prefix_conflict.insert("docs".to_owned(), b"file".to_vec());
+    prefix_conflict.insert("docs/readme.md".to_owned(), b"nested".to_vec());
+    let prefix_err = manager
+        .install(
+            &SkillBundle {
+                files: prefix_conflict,
+                expected_digest: None,
+                source: SkillSource::Local,
+            },
+            &InstallSkillOptions::default(),
+        )
+        .expect_err("file/directory prefix conflict must fail closed");
+    assert!(matches!(prefix_err, SessionOpsError::Confinement(_)));
+
+    // Non-portable Windows characters (including NTFS ADS `:`) must fail closed cross-platform.
+    for non_portable in [
+        "notes:stream.txt",
+        "bad<name>.txt",
+        "bad?name.txt",
+        "bad*name.txt",
+    ] {
+        let mut files = BTreeMap::new();
+        files.insert(
+            SKILL_ENTRYPOINT_FILENAME.to_owned(),
+            SAMPLE_SKILL_MD.as_bytes().to_vec(),
+        );
+        files.insert(non_portable.to_owned(), b"data".to_vec());
+        let Err(err) = manager.install(
+            &SkillBundle {
+                files,
+                expected_digest: None,
+                source: SkillSource::Local,
+            },
+            &InstallSkillOptions::default(),
+        ) else {
+            panic!("non-portable path `{non_portable}` must fail");
+        };
+        assert!(matches!(err, SessionOpsError::Confinement(_)));
+    }
+
+    // Case-variant `REGISTRY.JSON` and reserved metadata directories must fail closed.
+    for reserved in [
+        "REGISTRY.JSON",
+        "sub/Registry.Json",
+        ".git/config",
+        ".GIT/HEAD",
+        ".oms/state.json",
+    ] {
+        let mut files = BTreeMap::new();
+        files.insert(
+            SKILL_ENTRYPOINT_FILENAME.to_owned(),
+            SAMPLE_SKILL_MD.as_bytes().to_vec(),
+        );
+        files.insert(reserved.to_owned(), b"reserved".to_vec());
+        let Err(err) = manager.install(
+            &SkillBundle {
+                files,
+                expected_digest: None,
+                source: SkillSource::Local,
+            },
+            &InstallSkillOptions::default(),
+        ) else {
+            panic!("reserved path `{reserved}` must fail closed");
+        };
+        assert!(
+            matches!(err, SessionOpsError::SecurityPolicy(_)),
+            "expected SecurityPolicy for `{reserved}`, got {err:?}"
+        );
+    }
+}
+
+#[test]
+fn skill_registry_integrity_check_fails_closed_on_internal_and_dangling_skill_dir_symlinks() {
+    let temp_dir = TempDir::new().expect("tempdir");
+    let skills_root = temp_dir.path().join("skills");
+    let manager = SkillRegistryManager::open(&skills_root).expect("open registry");
+
+    let primary_bundle = SkillBundle::from_markdown(SAMPLE_SKILL_MD);
+    manager
+        .install(&primary_bundle, &InstallSkillOptions::default())
+        .expect("install primary skill");
+
+    let other_md = "---\nname: other-skill\ndescription: Another valid skill\n---\nOther body.\n";
+    manager
+        .install(
+            &SkillBundle::from_markdown(other_md),
+            &InstallSkillOptions::default(),
+        )
+        .expect("install other skill");
+
+    let scoped_md = "---\nname: @team/scoped-audit\ndescription: Scoped skill\n---\nScoped body.\n";
+    manager
+        .install(
+            &SkillBundle::from_markdown(scoped_md),
+            &InstallSkillOptions::default(),
+        )
+        .expect("install scoped skill");
+
+    let primary_name = SkillName::new("rust-audit").expect("name");
+    let primary_dir = manager.root().join("rust-audit");
+    let other_dir = manager.root().join("other-skill");
+
+    // Legitimately removed skill directory reports MissingFiles cleanly.
+    fs::remove_dir_all(&primary_dir).expect("remove primary dir");
+    assert_eq!(
+        manager
+            .verify_integrity(&primary_name)
+            .expect("missing dir returns MissingFiles"),
+        SkillIntegrityStatus::MissingFiles
+    );
+
+    #[cfg(unix)]
+    {
+        // Internal symlink staying inside `skills_root` must fail closed with SecurityPolicy,
+        // never downgraded to MissingFiles or Verified.
+        std::os::unix::fs::symlink(&other_dir, &primary_dir)
+            .expect("replace skill dir with internal symlink");
+        let internal_err = manager
+            .verify_integrity(&primary_name)
+            .expect_err("internal symlink at skill dir must fail closed");
+        assert!(matches!(internal_err, SessionOpsError::SecurityPolicy(_)));
+        let inspect_err = manager
+            .inspect(&primary_name)
+            .expect_err("inspect on symlinked skill dir must fail closed");
+        assert!(matches!(inspect_err, SessionOpsError::SecurityPolicy(_)));
+        let list_err = manager
+            .list()
+            .expect_err("list must fail closed when a skill dir is a symlink");
+        assert!(matches!(list_err, SessionOpsError::SecurityPolicy(_)));
+
+        // Dangling symlink at skill directory must also fail closed with SecurityPolicy.
+        fs::remove_file(&primary_dir).expect("remove internal symlink");
+        std::os::unix::fs::symlink(manager.root().join("missing-target"), &primary_dir)
+            .expect("create dangling skill dir symlink");
+        let dangling_err = manager
+            .verify_integrity(&primary_name)
+            .expect_err("dangling symlink at skill dir must fail closed");
+        assert!(matches!(dangling_err, SessionOpsError::SecurityPolicy(_)));
+
+        // Scoped skill `@team/scoped-audit` where `@team` parent is replaced with an internal
+        // symlink must fail closed with SecurityPolicy.
+        fs::remove_file(&primary_dir).expect("remove dangling symlink");
+        let scoped_name = SkillName::new("@team/scoped-audit").expect("scoped name");
+        let scope_dir = manager.root().join("@team");
+        fs::remove_dir_all(&scope_dir).expect("remove scope dir");
+        std::os::unix::fs::symlink(&other_dir, &scope_dir)
+            .expect("replace scope dir with internal symlink");
+        let scope_err = manager
+            .verify_integrity(&scoped_name)
+            .expect_err("internal symlink at @scope dir must fail closed");
+        assert!(matches!(scope_err, SessionOpsError::SecurityPolicy(_)));
+    }
+}
