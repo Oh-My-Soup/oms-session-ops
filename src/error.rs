@@ -293,21 +293,160 @@ fn redact_line_secrets(line: &str) -> String {
     redact_line_tokens(line)
 }
 
-fn redact_line_tokens(segment: &str) -> String {
-    let mut tokens = Vec::new();
-    let mut iter = segment.split_whitespace().peekable();
-    while let Some(word) = iter.next() {
-        if is_auth_scheme_token(word) {
-            tokens.push(word.to_owned());
-            if let Some(next_word) = iter.next() {
-                let (lead, _, trail) = peel_diag_punctuation(next_word);
-                tokens.push(format!("{lead}{REDACTED_SECRET_PLACEHOLDER}{trail}"));
-            }
-            continue;
-        }
-        tokens.push(redact_token(word));
+const MAX_REDACT_RECURSION_DEPTH: u8 = 4;
+
+enum DiagLineMode {
+    Normal,
+    ExpectSecretValue { closing_quote: Option<char> },
+}
+
+/// Split a compact JSON token into structural segments so every nested object, array element, and
+/// key/value pair is classified independently for secret redaction and PII scrubbing.
+pub(crate) fn split_compact_json_segments(word: &str) -> Vec<&str> {
+    let has_json_structure = word.contains("\":")
+        || word.contains("':")
+        || word.contains("\",\"")
+        || word.contains("','")
+        || word.contains("},{")
+        || word.contains("[{");
+    if !has_json_structure {
+        return vec![word];
     }
-    tokens.join(" ")
+    let bytes = word.as_bytes();
+    let mut segments = Vec::new();
+    let mut seg_start: usize = 0;
+    let mut idx: usize = 0;
+    while idx < bytes.len() {
+        let cur = bytes.get(idx).copied();
+        let next = bytes.get(idx.saturating_add(1)).copied();
+        let prev = idx.checked_sub(1).and_then(|pos| bytes.get(pos).copied());
+        let break_after = (cur == Some(b',') && matches!(next, Some(b'"' | b'\'' | b'{' | b'[')))
+            || (cur == Some(b':')
+                && matches!(prev, Some(b'"' | b'\''))
+                && matches!(next, Some(b'{' | b'[')))
+            || (cur == Some(b'[') && matches!(next, Some(b'{' | b'[')))
+            || (matches!(cur, Some(b'}' | b']')) && matches!(next, Some(b'{' | b'[')));
+        if break_after {
+            let split_at = idx.saturating_add(1);
+            if let Some(chunk) = word.get(seg_start..split_at) {
+                if !chunk.is_empty() {
+                    segments.push(chunk);
+                }
+                seg_start = split_at;
+            }
+        }
+        idx = idx.saturating_add(1);
+    }
+    if let Some(tail) = word.get(seg_start..) {
+        if !tail.is_empty() {
+            segments.push(tail);
+        }
+    }
+    if segments.is_empty() {
+        segments.push(word);
+    }
+    segments
+}
+
+fn redact_line_tokens(segment: &str) -> String {
+    let mut out_words = Vec::new();
+    let mut mode = DiagLineMode::Normal;
+
+    for raw_word in segment.split_whitespace() {
+        let mut word_out = String::with_capacity(raw_word.len());
+        for piece in split_compact_json_segments(raw_word) {
+            match mode {
+                DiagLineMode::ExpectSecretValue { closing_quote } => {
+                    let active_quote = closing_quote.or_else(|| leading_open_quote(piece));
+                    if is_auth_scheme_token(piece) {
+                        word_out.push_str(piece);
+                        let closed =
+                            active_quote.is_some_and(|quote| word_closes_quote(piece, quote));
+                        mode = if closed {
+                            DiagLineMode::Normal
+                        } else {
+                            DiagLineMode::ExpectSecretValue {
+                                closing_quote: active_quote,
+                            }
+                        };
+                        continue;
+                    }
+                    let (lead, core, trail) = peel_diag_punctuation(piece);
+                    if core.is_empty() {
+                        word_out.push_str(piece);
+                    } else {
+                        word_out.push_str(lead);
+                        word_out.push_str(REDACTED_SECRET_PLACEHOLDER);
+                        word_out.push_str(trail);
+                    }
+                    let closed = active_quote.is_none_or(|quote| word_closes_quote(piece, quote));
+                    mode = if closed {
+                        DiagLineMode::Normal
+                    } else {
+                        DiagLineMode::ExpectSecretValue {
+                            closing_quote: active_quote,
+                        }
+                    };
+                    continue;
+                }
+                DiagLineMode::Normal => {}
+            }
+
+            if is_auth_scheme_token(piece) {
+                word_out.push_str(piece);
+                mode = DiagLineMode::ExpectSecretValue {
+                    closing_quote: leading_open_quote(piece),
+                };
+                continue;
+            }
+
+            if let Some((prefix, key, val_part)) = split_json_kv_segment(piece) {
+                let sensitive_key = is_sensitive_param_key(key);
+                if val_part.is_empty() {
+                    word_out.push_str(piece);
+                    if sensitive_key {
+                        mode = DiagLineMode::ExpectSecretValue {
+                            closing_quote: None,
+                        };
+                    }
+                    continue;
+                }
+                if is_auth_scheme_token(val_part) && !value_starts_and_closes_quote(val_part) {
+                    word_out.push_str(prefix);
+                    word_out.push_str(val_part);
+                    mode = DiagLineMode::ExpectSecretValue {
+                        closing_quote: leading_open_quote(val_part),
+                    };
+                    continue;
+                }
+                if sensitive_key {
+                    word_out.push_str(prefix);
+                    let (lead, core, trail) = peel_diag_punctuation(val_part);
+                    if core.is_empty() {
+                        word_out.push_str(val_part);
+                    } else {
+                        word_out.push_str(lead);
+                        word_out.push_str(REDACTED_SECRET_PLACEHOLDER);
+                        word_out.push_str(trail);
+                    }
+                    if let Some(open_quote) = leading_open_quote(val_part) {
+                        mode = DiagLineMode::ExpectSecretValue {
+                            closing_quote: Some(open_quote),
+                        };
+                    }
+                    continue;
+                }
+                word_out.push_str(prefix);
+                word_out.push_str(&redact_token(val_part));
+                continue;
+            }
+
+            word_out.push_str(&redact_token(piece));
+        }
+        out_words.push(word_out);
+    }
+
+    out_words.join(" ")
 }
 
 fn is_auth_scheme_token(word: &str) -> bool {
@@ -317,25 +456,114 @@ fn is_auth_scheme_token(word: &str) -> bool {
     inner.eq_ignore_ascii_case("bearer") || inner.eq_ignore_ascii_case("basic")
 }
 
+fn leading_open_quote(word: &str) -> Option<char> {
+    let first = word.chars().next()?;
+    if !matches!(first, '"' | '\'') {
+        return None;
+    }
+    let after_first = word.get(first.len_utf8()..)?;
+    if word_closes_quote(after_first, first) {
+        None
+    } else {
+        Some(first)
+    }
+}
+
+fn value_starts_and_closes_quote(value: &str) -> bool {
+    let Some(first) = value.chars().next() else {
+        return false;
+    };
+    if !matches!(first, '"' | '\'') {
+        return false;
+    }
+    value
+        .get(first.len_utf8()..)
+        .is_some_and(|after_first| word_closes_quote(after_first, first))
+}
+
+fn word_closes_quote(word: &str, quote: char) -> bool {
+    let trimmed = word.trim_end_matches([',', ';', ')', ']', '}', '.', '!', '?']);
+    trimmed.ends_with(quote)
+}
+
+fn split_json_kv_segment(piece: &str) -> Option<(&str, &str, &str)> {
+    let struct_bytes: usize = piece
+        .chars()
+        .take_while(|ch| matches!(ch, '{' | '[' | '(' | '<'))
+        .map(char::len_utf8)
+        .sum();
+    let (_, after_struct) = piece.split_at_checked(struct_bytes)?;
+    let quote_char = after_struct.chars().next()?;
+    if !matches!(quote_char, '"' | '\'') {
+        return None;
+    }
+    let quote_len = quote_char.len_utf8();
+    let (_, after_open_quote) = after_struct.split_at_checked(quote_len)?;
+    let close_quote_pos = after_open_quote.find(quote_char)?;
+    let (key, from_close_quote) = after_open_quote.split_at_checked(close_quote_pos)?;
+    if key.is_empty() || key.contains("://") {
+        return None;
+    }
+    let (_, after_close_quote) = from_close_quote.split_at_checked(quote_len)?;
+    if !after_close_quote.starts_with(':') {
+        return None;
+    }
+    let prefix_len = struct_bytes
+        .checked_add(quote_len)?
+        .checked_add(close_quote_pos)?
+        .checked_add(quote_len)?
+        .checked_add(1)?;
+    let (prefix, val_part) = piece.split_at_checked(prefix_len)?;
+    Some((prefix, key, val_part))
+}
+
 fn redact_token(token: &str) -> String {
     let (lead, core, trail) = peel_diag_punctuation(token);
     if core.is_empty() {
         return token.to_owned();
     }
-    let replaced = redact_core_token(core);
+    let replaced = redact_core_token_depth(core, 0);
     format!("{lead}{replaced}{trail}")
 }
 
-fn redact_core_token(core: &str) -> String {
+fn redact_core_token_depth(core: &str, depth: u8) -> String {
+    if depth >= MAX_REDACT_RECURSION_DEPTH {
+        return core.to_owned();
+    }
     if let Some(redacted_url) = redact_url_secrets(core) {
         return redacted_url;
     }
     if has_secret_token_prefix(core) {
         return REDACTED_SECRET_PLACEHOLDER.to_owned();
     }
+    if let Some((prefix, key, val_part)) = split_json_kv_segment(core) {
+        if !val_part.is_empty() {
+            let (lead, inner, trail) = peel_diag_punctuation(val_part);
+            if inner.is_empty() {
+                return core.to_owned();
+            }
+            if is_sensitive_param_key(key) {
+                return format!("{prefix}{lead}{REDACTED_SECRET_PLACEHOLDER}{trail}");
+            }
+            let redacted = redact_core_token_depth(inner, depth.saturating_add(1));
+            return format!("{prefix}{lead}{redacted}{trail}");
+        }
+    }
     if let Some(query_body) = core.strip_prefix('?') {
         if query_body.contains('=') {
             return format!("?{}", redact_query_string(query_body));
+        }
+    }
+    if let Some((key, val)) = core.split_once('=') {
+        if !val.is_empty() {
+            let (open_q, inner_val, close_q) = peel_value_quotes(val);
+            if let Some(redacted_url) = redact_url_secrets(inner_val) {
+                return if is_sensitive_param_key(key) {
+                    format!("{key}={open_q}{REDACTED_SECRET_PLACEHOLDER}{close_q}")
+                } else {
+                    format!("{key}={open_q}{redacted_url}{close_q}")
+                };
+            }
         }
     }
     if core.contains('&') && core.contains('=') {
@@ -343,7 +571,15 @@ fn redact_core_token(core: &str) -> String {
     }
     if let Some((key, val)) = core.split_once('=') {
         if !val.is_empty() {
-            return redact_key_value(key, val);
+            return redact_key_value_depth(key, val, depth);
+        }
+    }
+    if let Some((prefix, rest)) = core.split_once(':') {
+        if !prefix.is_empty() {
+            let (open_q, inner_rest, close_q) = peel_value_quotes(rest);
+            if let Some(redacted_url) = redact_url_secrets(inner_rest) {
+                return format!("{prefix}:{open_q}{redacted_url}{close_q}");
+            }
         }
     }
     core.to_owned()
@@ -409,7 +645,7 @@ fn redact_query_string(query: &str) -> String {
     for segment in query.split('&') {
         if let Some((key, val)) = segment.split_once('=') {
             if !val.is_empty() {
-                parts.push(redact_key_value(key, val));
+                parts.push(redact_key_value_depth(key, val, 0));
                 continue;
             }
         }
@@ -422,8 +658,11 @@ fn redact_query_string(query: &str) -> String {
     parts.join("&")
 }
 
-fn redact_key_value(key: &str, val: &str) -> String {
-    let (open_q, inner_val, close_q) = peel_outer_quotes(val);
+fn redact_key_value_depth(key: &str, val: &str, depth: u8) -> String {
+    let (open_q, inner_val, close_q) = peel_value_quotes(val);
+    if inner_val.is_empty() {
+        return format!("{key}={val}");
+    }
     if is_sensitive_param_key(key) {
         return format!("{key}={open_q}{REDACTED_SECRET_PLACEHOLDER}{close_q}");
     }
@@ -433,15 +672,32 @@ fn redact_key_value(key: &str, val: &str) -> String {
     if has_secret_token_prefix(inner_val) {
         return format!("{key}={open_q}{REDACTED_SECRET_PLACEHOLDER}{close_q}");
     }
+    if depth.saturating_add(1) < MAX_REDACT_RECURSION_DEPTH {
+        let direct_redacted = redact_core_token_depth(inner_val, depth.saturating_add(1));
+        if direct_redacted != inner_val {
+            return format!("{key}={open_q}{direct_redacted}{close_q}");
+        }
+        let (lead, inner_core, trail) = peel_diag_punctuation(inner_val);
+        if !inner_core.is_empty() {
+            let redacted = redact_core_token_depth(inner_core, depth.saturating_add(1));
+            if redacted != inner_core {
+                return format!("{key}={open_q}{lead}{redacted}{trail}{close_q}");
+            }
+        }
+    }
     format!("{key}={val}")
 }
 
 fn is_sensitive_param_key(key: &str) -> bool {
     let lower = key.trim_start_matches(['?', '-']).to_ascii_lowercase();
+    if lower.ends_with("_tokens") {
+        return false;
+    }
     lower.contains("token")
         || lower.contains("secret")
         || lower.contains("password")
         || lower.contains("passwd")
+        || lower.contains("passphrase")
         || lower.contains("api_key")
         || lower.contains("apikey")
         || lower.contains("api-key")
@@ -452,8 +708,14 @@ fn is_sensitive_param_key(key: &str) -> bool {
         || lower.contains("x-amz-security-token")
         || lower.contains("private_key")
         || lower.contains("private-key")
+        || lower.contains("privatekey")
         || lower.contains("access_key")
         || lower.contains("access-key")
+        || lower.contains("accesskey")
+        || lower.contains("signing_key")
+        || lower.contains("signing-key")
+        || lower.contains("encryption_key")
+        || lower.contains("encryption-key")
         || lower.contains("cookie")
         || lower.contains("authorization")
         || lower.contains("bearer")
@@ -500,15 +762,42 @@ fn peel_diag_punctuation(word: &str) -> (&str, &str, &str) {
     (lead, core, trail)
 }
 
-fn peel_outer_quotes(val: &str) -> (&str, &str, &str) {
-    for quote in ["\"", "'", "`"] {
-        if let Some(after_open) = val.strip_prefix(quote) {
-            if let Some(inner) = after_open.strip_suffix(quote) {
-                return (quote, inner, quote);
+fn peel_value_quotes(val: &str) -> (&str, &str, &str) {
+    let mut open_len: usize = 0;
+    while let Some(rest) = val.get(open_len..) {
+        if rest.starts_with("\\\"") || rest.starts_with("\\'") {
+            open_len = open_len.saturating_add(2);
+        } else if let Some(ch) = rest.chars().next() {
+            if matches!(ch, '"' | '\'' | '`') {
+                open_len = open_len.saturating_add(ch.len_utf8());
+            } else {
+                break;
             }
+        } else {
+            break;
         }
     }
-    ("", val, "")
+    let Some((open_q, after_open)) = val.split_at_checked(open_len) else {
+        return ("", val, "");
+    };
+    let mut inner_len = after_open.len();
+    while let Some(slice) = after_open.get(..inner_len) {
+        if slice.ends_with("\\\"") || slice.ends_with("\\'") {
+            inner_len = inner_len.saturating_sub(2);
+        } else if let Some(ch) = slice.chars().next_back() {
+            if matches!(ch, '"' | '\'' | '`') {
+                inner_len = inner_len.saturating_sub(ch.len_utf8());
+            } else {
+                break;
+            }
+        } else {
+            break;
+        }
+    }
+    let Some((inner, close_q)) = after_open.split_at_checked(inner_len) else {
+        return (open_q, after_open, "");
+    };
+    (open_q, inner, close_q)
 }
 
 fn truncate_utf8_bytes(text: &str, max_bytes: usize) -> String {

@@ -1,6 +1,6 @@
 # oms-session-ops
 
-Standalone opt-in session operations and host-management crate (`[P1-28]`) for [OMS](https://github.com/Oh-My-Soup/oms-next).
+Standalone opt-in session operations and host-management crate for [OMS](https://github.com/Oh-My-Soup/oms-next).
 
 ## Subsystems
 

@@ -10,6 +10,8 @@ mod viewer;
 use std::{
     borrow::Cow,
     fmt::{Arguments, Write as _},
+    fs,
+    io::ErrorKind,
     path::Path,
 };
 
@@ -24,6 +26,7 @@ pub use crate::export_html::{
 use crate::{
     error::SessionOpsError,
     export_html::viewer::{VIEWER_INLINE_JS, render_inline_stylesheet},
+    importers::reject_symlink_ancestors,
     types::{ImportedMessage, ImportedSession, MessageContentBlock, SubagentTrace},
 };
 
@@ -178,15 +181,60 @@ pub fn export_session_to_html(
 
 /// Export an [`ImportedSession`] and atomically write the resulting HTML file to `output_path`.
 ///
-/// Refuses symlinks at `output_path` or its parent directory via `oms-platform-user`.
+/// Refuses symlinks at `output_path` or any ancestor directory via ancestor symlink validation and
+/// `oms-platform-user`.
 pub fn write_session_html_file(
     session: &ImportedSession,
     output_path: &Path,
     options: &HtmlExportOptions,
 ) -> Result<usize, SessionOpsError> {
+    if output_path.as_os_str().is_empty() || output_path.file_name().is_none() {
+        return Err(SessionOpsError::InvalidInput(
+            "HTML export output path must include a file name".to_owned(),
+        ));
+    }
+    let parent = output_path
+        .parent()
+        .filter(|dir| !dir.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    reject_symlink_ancestors(parent, false, "write HTML session export")?;
+    reject_unsafe_export_target(output_path)?;
+
     let html = export_session_to_html(session, options)?;
-    replace_public_file(output_path, html.as_bytes())?;
+    reject_symlink_ancestors(parent, false, "write HTML session export")?;
+    reject_unsafe_export_target(output_path)?;
+    replace_public_file(output_path, html.as_bytes()).map_err(|err| {
+        if fs::symlink_metadata(output_path).is_ok_and(|meta| meta.file_type().is_symlink())
+            || err.to_string().contains("is a symlink")
+        {
+            SessionOpsError::SecurityPolicy(
+                "refusing to write HTML session export through a symbolic link".to_owned(),
+            )
+        } else {
+            SessionOpsError::from(err)
+        }
+    })?;
     Ok(html.len())
+}
+
+fn reject_unsafe_export_target(output_path: &Path) -> Result<(), SessionOpsError> {
+    match fs::symlink_metadata(output_path) {
+        Ok(meta) => {
+            if meta.file_type().is_symlink() {
+                return Err(SessionOpsError::SecurityPolicy(
+                    "refusing to write HTML session export to a symbolic link".to_owned(),
+                ));
+            }
+            if !meta.file_type().is_file() {
+                return Err(SessionOpsError::SecurityPolicy(
+                    "refusing to write HTML session export to a non-regular file".to_owned(),
+                ));
+            }
+            Ok(())
+        }
+        Err(err) if err.kind() == ErrorKind::NotFound => Ok(()),
+        Err(err) => Err(SessionOpsError::from(err)),
+    }
 }
 
 fn filter_session_for_export<'a>(

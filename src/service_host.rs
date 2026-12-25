@@ -350,6 +350,7 @@ impl fmt::Debug for ServiceManifest {
             .iter()
             .map(|arg| redact_diagnostic_text(arg))
             .collect();
+        let safe_endpoint = redact_diagnostic_text(&self.endpoint);
         formatter
             .debug_struct("ServiceManifest")
             .field("service_id", &self.service_id)
@@ -359,7 +360,7 @@ impl fmt::Debug for ServiceManifest {
             .field("arguments", &safe_args)
             .field("working_directory", &self.working_directory)
             .field("log_directory", &self.log_directory)
-            .field("endpoint", &self.endpoint)
+            .field("endpoint", &safe_endpoint)
             .field("environment", &safe_env)
             .field("stop_grace_seconds", &self.stop_grace_seconds)
             .field("restart_delay_seconds", &self.restart_delay_seconds)

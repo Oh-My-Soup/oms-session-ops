@@ -221,7 +221,10 @@ pub(crate) fn detect_header_word(word: &str) -> Option<HeaderWordMatch<'_>> {
         && (rest_after_colon.is_empty()
             || rest_after_colon.starts_with('"')
             || rest_after_colon.starts_with('\''));
-    if !is_sensitive_header && !is_json_secret_key {
+    let is_json_inline_auth_scheme = key_quote_closed
+        && is_auth_scheme_word(rest_after_colon)
+        && !value_starts_and_closes_quote(rest_after_colon);
+    if !is_sensitive_header && !is_json_secret_key && !is_json_inline_auth_scheme {
         return None;
     }
 

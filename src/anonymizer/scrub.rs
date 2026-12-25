@@ -9,11 +9,12 @@ use crate::{
     anonymizer::patterns::{
         HeaderWordMatch, detect_header_word, extract_drive_prefix, is_assignment_key,
         is_auth_scheme_word, is_generic_segment, is_secret_assignment_key, is_secret_token,
-        leading_open_quote, looks_like_email, looks_like_filesystem_path, looks_like_url,
-        peel_outer_quotes, peel_punctuation, split_hostname_with_port, split_ip_token,
-        split_known_extension, split_user_at_host, url_authority_has_userinfo, word_closes_quote,
-        word_ends_with_semicolon,
+        is_sensitive_header_name, leading_open_quote, looks_like_email, looks_like_filesystem_path,
+        looks_like_url, peel_outer_quotes, peel_punctuation, split_hostname_with_port,
+        split_ip_token, split_known_extension, split_user_at_host, url_authority_has_userinfo,
+        word_closes_quote, word_ends_with_semicolon,
     },
+    error::split_compact_json_segments,
     types::SecretSalt,
 };
 
@@ -719,6 +720,32 @@ impl PseudonymTable {
             return self.pseudonym(PseudonymCategory::Secret, core);
         }
 
+        // 2b. Compact JSON `"key":"value"` or `'key':'value'` pairs inside free text (before
+        //     query-string splitting so URLs with query parameters inside JSON stay intact).
+        for sep in ["\":\"", "':'"] {
+            if let Some((key_part, val_part)) = core.split_once(sep) {
+                if !key_part.is_empty() && !val_part.is_empty() {
+                    if (!key_part.to_ascii_lowercase().ends_with("_tokens")
+                        && is_secret_assignment_key(key_part))
+                        || is_sensitive_header_name(key_part)
+                    {
+                        self.stats.credentials_scrubbed =
+                            self.stats.credentials_scrubbed.saturating_add(1);
+                        let token = self.pseudonym(PseudonymCategory::Secret, val_part);
+                        return format!("{key_part}{sep}{token}");
+                    }
+                    let scrubbed_val = self.scrub_core_token(
+                        val_part,
+                        known_usernames,
+                        known_hostnames,
+                        known_repos,
+                        strict_shell_arg,
+                    );
+                    return format!("{key_part}{sep}{scrubbed_val}");
+                }
+            }
+        }
+
         // 3. Query-string tokens (`?next=https://...&token=abc` or
         //    `login?next=https://...&token=abc`) so embedded URLs and query secrets are always
         //    scrubbed even when preceded by a relative path segment.
@@ -764,22 +791,6 @@ impl PseudonymTable {
             if !prefix.is_empty() && looks_like_url(rest) {
                 let scrubbed_url = self.scrub_url(rest);
                 return format!("{prefix}:{scrubbed_url}");
-            }
-        }
-
-        // 4c. Compact JSON `"key":"value"` or `'key':'value'` pairs inside free text.
-        for sep in ["\":\"", "':'"] {
-            if let Some((key_part, val_part)) = core.split_once(sep) {
-                if !key_part.is_empty() && !val_part.is_empty() {
-                    let scrubbed_val = self.scrub_core_token(
-                        val_part,
-                        known_usernames,
-                        known_hostnames,
-                        known_repos,
-                        strict_shell_arg,
-                    );
-                    return format!("{key_part}{sep}{scrubbed_val}");
-                }
             }
         }
 
@@ -909,42 +920,4 @@ impl PseudonymTable {
         }
         parts.join("&")
     }
-}
-
-fn split_compact_json_segments(word: &str) -> Vec<&str> {
-    if !word.contains("\":") && !word.contains("':") {
-        return vec![word];
-    }
-    let bytes = word.as_bytes();
-    let mut segments = Vec::new();
-    let mut seg_start: usize = 0;
-    let mut idx: usize = 0;
-    while idx < bytes.len() {
-        let cur = bytes.get(idx).copied();
-        let next = bytes.get(idx.saturating_add(1)).copied();
-        let prev = idx.checked_sub(1).and_then(|pos| bytes.get(pos).copied());
-        let break_after = (cur == Some(b',') && matches!(next, Some(b'"' | b'\'')))
-            || (cur == Some(b':')
-                && matches!(prev, Some(b'"' | b'\''))
-                && matches!(next, Some(b'{' | b'[')));
-        if break_after {
-            let split_at = idx.saturating_add(1);
-            if let Some(chunk) = word.get(seg_start..split_at) {
-                if !chunk.is_empty() {
-                    segments.push(chunk);
-                }
-                seg_start = split_at;
-            }
-        }
-        idx = idx.saturating_add(1);
-    }
-    if let Some(tail) = word.get(seg_start..) {
-        if !tail.is_empty() {
-            segments.push(tail);
-        }
-    }
-    if segments.is_empty() {
-        segments.push(word);
-    }
-    segments
 }

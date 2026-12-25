@@ -7,19 +7,17 @@
 
 mod frontmatter;
 mod scripts;
+mod storage;
 
 use std::{
     collections::BTreeMap,
     fs,
     path::{Path, PathBuf},
-    time::{SystemTime, UNIX_EPOCH},
 };
 
 use oms_contracts::ContentDigest;
 use oms_platform_fs_safe::{
-    CaseCollisionTracker, ConfinedRoot, EntryKind, FsSafeError, WalkConfig, WalkLimitReason,
-    WorkspaceBoundary, is_reserved_metadata_component,
-    names::{may_be_same_name, name_key},
+    ConfinedRoot, EntryKind, FsSafeError, WalkConfig, WalkLimitReason, WorkspaceBoundary,
     walk_confined,
 };
 use oms_platform_user::private;
@@ -32,8 +30,16 @@ pub use crate::skills::frontmatter::{
 };
 use crate::{
     error::SessionOpsError,
-    skills::scripts::is_script_or_executable_file,
-    types::{SkillName, is_windows_reserved_stem},
+    importers::reject_symlink_ancestors,
+    skills::{
+        scripts::is_script_or_executable_file,
+        storage::{
+            create_confined_dir_all, current_epoch_ms, path_entry_exists_nofollow,
+            reject_symlink_components_under_root, remove_confined_tree,
+            validate_bundle_bounds_and_paths, write_bundle_files,
+        },
+    },
+    types::SkillName,
 };
 
 /// Required entrypoint filename inside every skill bundle.
@@ -337,10 +343,17 @@ impl std::fmt::Debug for SkillRegistryManager {
 impl SkillRegistryManager {
     /// Open or initialize a confined skill registry under `skills_root`.
     ///
-    /// Creates `skills_root` privately via `oms-platform-user::private::create_trusted_dir` and
-    /// refuses symlinks.
+    /// Validates every ancestor directory against symlinks, creates `skills_root` privately via
+    /// `oms-platform-user::private::create_trusted_dir`, and refuses symlinks.
     pub fn open(skills_root: &Path) -> Result<Self, SessionOpsError> {
+        if skills_root.as_os_str().is_empty() {
+            return Err(SessionOpsError::InvalidInput(
+                "skills root directory path must not be empty".to_owned(),
+            ));
+        }
+        reject_symlink_ancestors(skills_root, true, "open skill registry")?;
         private::create_trusted_dir(skills_root)?;
+        reject_symlink_ancestors(skills_root, false, "open skill registry")?;
         let boundary = WorkspaceBoundary::new(skills_root)?;
         Ok(Self {
             root_path: boundary.as_path().to_path_buf(),
@@ -409,6 +422,13 @@ impl SkillRegistryManager {
             });
         }
 
+        reject_symlink_ancestors(&self.root_path, false, "install skill")?;
+        reject_symlink_components_under_root(
+            &self.root_path,
+            name.relative_storage_dir(),
+            true,
+            "install skill",
+        )?;
         let skill_dir = self.confined_skill_dir(&name)?;
         if path_entry_exists_nofollow(&skill_dir)? {
             remove_confined_tree(&self.boundary, &skill_dir)?;
@@ -455,6 +475,7 @@ impl SkillRegistryManager {
         expected_digest: Option<&ContentDigest>,
         options: &InstallSkillOptions,
     ) -> Result<InstalledSkillRecord, SessionOpsError> {
+        reject_symlink_ancestors(source_dir, false, "install skill from directory")?;
         let confined = ConfinedRoot::open(source_dir)?;
         let walk_config = WalkConfig {
             max_depth: MAX_SKILL_BUNDLE_DEPTH,
@@ -596,20 +617,31 @@ impl SkillRegistryManager {
 
     /// Remove an installed skill bundle from the confined skills directory and update `registry.json`.
     pub fn remove(&self, name: &SkillName) -> Result<bool, SessionOpsError> {
+        reject_symlink_ancestors(&self.root_path, false, "remove skill")?;
         let mut state = self.load_state()?;
-        let existed = state.skills.remove(name).is_some();
+        reject_symlink_components_under_root(
+            &self.root_path,
+            name.relative_storage_dir(),
+            true,
+            "remove skill",
+        )?;
         let skill_dir = self.confined_skill_dir(name)?;
         if path_entry_exists_nofollow(&skill_dir)? {
             remove_confined_tree(&self.boundary, &skill_dir)?;
-            // Prune now-empty `@scope` parent dir for scoped skills.
+            // Prune now-empty `@scope` parent dir for scoped skills (only if still a real dir).
             if name.as_str().starts_with('@') {
                 if let Some(scope_dir) = skill_dir.parent() {
-                    if scope_dir != self.root_path {
+                    if scope_dir != self.root_path
+                        && fs::symlink_metadata(scope_dir).is_ok_and(|meta| {
+                            meta.file_type().is_dir() && !meta.file_type().is_symlink()
+                        })
+                    {
                         drop(fs::remove_dir(scope_dir));
                     }
                 }
             }
         }
+        let existed = state.skills.remove(name).is_some();
         if existed {
             self.save_state(&state)?;
         }
@@ -733,6 +765,7 @@ impl SkillRegistryManager {
         &self,
         name: &SkillName,
     ) -> Result<Option<ConfinedRoot>, SessionOpsError> {
+        reject_symlink_ancestors(&self.root_path, false, "inspect installed skill")?;
         let mut cursor = self.root_path.clone();
         for component in name.relative_storage_dir().split('/') {
             cursor.push(component);
@@ -781,8 +814,15 @@ impl SkillRegistryManager {
     }
 
     fn load_state(&self) -> Result<RegistryFileState, SessionOpsError> {
+        reject_symlink_ancestors(&self.root_path, false, "read skill registry manifest")?;
+        reject_symlink_components_under_root(
+            &self.root_path,
+            SKILL_REGISTRY_FILENAME,
+            false,
+            "read skill registry manifest",
+        )?;
         let path = self.registry_file_path()?;
-        if !path.exists() {
+        if !path_entry_exists_nofollow(&path)? {
             return Ok(RegistryFileState::default());
         }
         let confined = ConfinedRoot::open(&self.root_path)?;
@@ -800,6 +840,13 @@ impl SkillRegistryManager {
     }
 
     fn save_state(&self, state: &RegistryFileState) -> Result<(), SessionOpsError> {
+        reject_symlink_ancestors(&self.root_path, false, "write skill registry manifest")?;
+        reject_symlink_components_under_root(
+            &self.root_path,
+            SKILL_REGISTRY_FILENAME,
+            false,
+            "write skill registry manifest",
+        )?;
         let path = self.registry_file_path()?;
         let serialized = serde_json::to_vec_pretty(state).map_err(|err| {
             SessionOpsError::Parse(format!(
@@ -809,129 +856,4 @@ impl SkillRegistryManager {
         private::replace_file(&path, &serialized)?;
         Ok(())
     }
-}
-
-fn validate_bundle_bounds_and_paths(
-    files: &BTreeMap<String, Vec<u8>>,
-) -> Result<(), SessionOpsError> {
-    if files.len() > MAX_SKILL_BUNDLE_FILES {
-        return Err(SessionOpsError::LimitExceeded {
-            resource: "skill_bundle_files",
-            observed: u64::try_from(files.len()).unwrap_or(u64::MAX),
-            max: u64::try_from(MAX_SKILL_BUNDLE_FILES).unwrap_or(u64::MAX),
-        });
-    }
-    let registry_key = name_key(SKILL_REGISTRY_FILENAME);
-    let mut collision_tracker = CaseCollisionTracker::new();
-    let mut total_bytes: usize = 0;
-    for (rel_path, content) in files {
-        let components = collision_tracker.insert_path(rel_path)?;
-        if components.is_empty() {
-            return Err(SessionOpsError::InvalidInput(
-                "skill bundle contains empty relative path".to_owned(),
-            ));
-        }
-        if components.len() > MAX_SKILL_BUNDLE_DEPTH {
-            return Err(SessionOpsError::LimitExceeded {
-                resource: "skill_bundle_depth",
-                observed: u64::try_from(components.len()).unwrap_or(u64::MAX),
-                max: u64::try_from(MAX_SKILL_BUNDLE_DEPTH).unwrap_or(u64::MAX),
-            });
-        }
-        for comp in &components {
-            if is_windows_reserved_stem(comp)
-                || is_reserved_metadata_component(comp)
-                || may_be_same_name(comp, SKILL_REGISTRY_FILENAME)
-                || name_key(comp) == registry_key
-            {
-                return Err(SessionOpsError::SecurityPolicy(format!(
-                    "skill bundle path `{rel_path}` contains reserved component `{comp}`"
-                )));
-            }
-        }
-        if content.len() > MAX_SKILL_FILE_BYTES {
-            return Err(SessionOpsError::LimitExceeded {
-                resource: "skill_file_bytes",
-                observed: u64::try_from(content.len()).unwrap_or(u64::MAX),
-                max: u64::try_from(MAX_SKILL_FILE_BYTES).unwrap_or(u64::MAX),
-            });
-        }
-        total_bytes =
-            total_bytes
-                .checked_add(content.len())
-                .ok_or(SessionOpsError::ArithmeticOverflow(
-                    "skill_bundle_total_bytes",
-                ))?;
-        if total_bytes > MAX_SKILL_BUNDLE_TOTAL_BYTES {
-            return Err(SessionOpsError::LimitExceeded {
-                resource: "skill_bundle_total_bytes",
-                observed: u64::try_from(total_bytes).unwrap_or(u64::MAX),
-                max: u64::try_from(MAX_SKILL_BUNDLE_TOTAL_BYTES).unwrap_or(u64::MAX),
-            });
-        }
-    }
-    Ok(())
-}
-
-fn write_bundle_files(
-    boundary: &WorkspaceBoundary,
-    skill_dir: &Path,
-    files: &BTreeMap<String, Vec<u8>>,
-) -> Result<(), SessionOpsError> {
-    for (rel_path, content) in files {
-        let target = skill_dir.join(rel_path);
-        let contained = boundary.resolve(&target)?;
-        if let Some(parent) = contained.absolute.parent() {
-            create_confined_dir_all(boundary, parent)?;
-        }
-        private::replace_file(&contained.absolute, content)?;
-    }
-    Ok(())
-}
-
-fn create_confined_dir_all(
-    boundary: &WorkspaceBoundary,
-    dir: &Path,
-) -> Result<(), SessionOpsError> {
-    let contained = boundary.resolve(dir)?;
-    private::create_dir_all(&contained.absolute)?;
-    Ok(())
-}
-
-fn remove_confined_tree(
-    boundary: &WorkspaceBoundary,
-    target: &Path,
-) -> Result<(), SessionOpsError> {
-    let contained = boundary.resolve(target)?;
-    if contained.absolute == boundary.as_path() {
-        return Err(SessionOpsError::SecurityPolicy(
-            "refusing to delete the skills root directory itself".to_owned(),
-        ));
-    }
-    let meta = fs::symlink_metadata(&contained.absolute)?;
-    if meta.file_type().is_symlink() {
-        return Err(SessionOpsError::SecurityPolicy(
-            "refusing to remove symlinked skill directory".to_owned(),
-        ));
-    }
-    if meta.file_type().is_dir() {
-        fs::remove_dir_all(&contained.absolute)?;
-    } else {
-        fs::remove_file(&contained.absolute)?;
-    }
-    Ok(())
-}
-
-fn path_entry_exists_nofollow(path: &Path) -> Result<bool, SessionOpsError> {
-    match fs::symlink_metadata(path) {
-        Ok(_) => Ok(true),
-        Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(false),
-        Err(err) => Err(SessionOpsError::from(err)),
-    }
-}
-
-fn current_epoch_ms() -> i64 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map_or(0, |dur| i64::try_from(dur.as_millis()).unwrap_or(i64::MAX))
 }

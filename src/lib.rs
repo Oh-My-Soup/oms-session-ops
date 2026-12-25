@@ -1,5 +1,4 @@
-//! `oms-session-ops` — Standalone opt-in session operations and host-management crate (`[P1-28]`)
-//! for OMS.
+//! `oms-session-ops` — Standalone opt-in session operations and host-management crate for OMS.
 //!
 //! Organized into seven cohesive, zero-`unsafe` subsystems:
 //! 1. [`importers`]: Bounded JSONL/JSON session importers for Claude Code (`@claude`), `OpenAI`
