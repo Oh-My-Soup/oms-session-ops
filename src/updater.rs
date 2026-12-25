@@ -9,8 +9,9 @@ mod http;
 mod ownership;
 
 use std::{
+    ffi::{OsStr, OsString},
     fs::{self, File},
-    io::Write,
+    io::{self, Write},
     path::{Path, PathBuf},
     sync::atomic::{AtomicU64, Ordering},
 };
@@ -42,6 +43,8 @@ pub const DEFAULT_MAX_BINARY_BYTES: usize = 256 * 1024 * 1024;
 pub const DEFAULT_GITHUB_REPO: &str = "Oh-My-Soup/oms-next";
 
 static TEMP_BINARY_SEQ: AtomicU64 = AtomicU64::new(1);
+
+const MAX_STAGING_ATTEMPTS: usize = 1_024;
 
 /// Release channel targeted by `oms update`.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -412,14 +415,9 @@ pub fn apply_verified_binary_update(
     reject_symlink_ancestors(parent, false, "update binary")?;
     reject_unsafe_update_target(target_path)?;
 
-    let seq = TEMP_BINARY_SEQ.fetch_add(1, Ordering::Relaxed);
-    let mut temp_name = std::ffi::OsString::from(".oms-update-");
-    temp_name.push(file_name);
-    temp_name.push(format!("-{}-{seq}.tmp", std::process::id()));
-    let temp_path = parent.join(temp_name);
-
-    let write_outcome = write_and_sync_executable(&temp_path, binary_bytes);
-    if let Err(err) = write_outcome {
+    let (temp_file, temp_path) =
+        create_unique_temp_executable_with_seq(parent, file_name, &TEMP_BINARY_SEQ)?;
+    if let Err(err) = write_and_sync_executable(temp_file, binary_bytes) {
         drop(fs::remove_file(&temp_path));
         return Err(err);
     }
@@ -430,9 +428,26 @@ pub fn apply_verified_binary_update(
         drop(fs::remove_file(&temp_path));
         return Err(err);
     }
-    if let Err(err) = rename(&temp_path, target_path) {
+
+    #[cfg(windows)]
+    let replace_outcome = replace_executable_with_move_aside(
+        MoveAsideContext {
+            temp_path: &temp_path,
+            target_path,
+            parent,
+            file_name,
+            counter: &TEMP_BINARY_SEQ,
+        },
+        |from, to| fs::rename(from, to),
+        rename,
+        |path| fs::remove_file(path),
+    );
+    #[cfg(not(windows))]
+    let replace_outcome = rename(&temp_path, target_path).map_err(SessionOpsError::from);
+
+    if let Err(err) = replace_outcome {
         drop(fs::remove_file(&temp_path));
-        return Err(SessionOpsError::from(err));
+        return Err(err);
     }
     sync_directory(parent)?;
 
@@ -441,6 +456,119 @@ pub fn apply_verified_binary_update(
         bytes_written: expected_size,
         verified_digest,
     })
+}
+
+fn create_unique_temp_executable_with_seq(
+    parent: &Path,
+    file_name: &OsStr,
+    counter: &AtomicU64,
+) -> Result<(File, PathBuf), SessionOpsError> {
+    for _attempt in 0..MAX_STAGING_ATTEMPTS {
+        let seq = counter.fetch_add(1, Ordering::Relaxed);
+        let mut temp_name = OsString::from(".oms-update-");
+        temp_name.push(file_name);
+        temp_name.push(format!("-{}-{seq}.tmp", std::process::id()));
+        let temp_path = parent.join(temp_name);
+        match File::options()
+            .write(true)
+            .create_new(true)
+            .open(&temp_path)
+        {
+            Ok(file) => return Ok((file, temp_path)),
+            Err(err) if err.kind() == io::ErrorKind::AlreadyExists => {}
+            Err(err) => return Err(SessionOpsError::from(err)),
+        }
+    }
+    Err(SessionOpsError::from(io::Error::new(
+        io::ErrorKind::AlreadyExists,
+        "exhausted staging filename attempts while preparing binary update",
+    )))
+}
+
+#[cfg(any(windows, test))]
+fn is_live_executable_replace_error(err: &io::Error) -> bool {
+    err.kind() == io::ErrorKind::PermissionDenied || matches!(err.raw_os_error(), Some(5 | 32 | 33))
+}
+
+#[cfg(any(windows, test))]
+fn allocate_unique_backup_path_with_seq(
+    parent: &Path,
+    file_name: &OsStr,
+    counter: &AtomicU64,
+) -> Result<PathBuf, SessionOpsError> {
+    for _attempt in 0..MAX_STAGING_ATTEMPTS {
+        let seq = counter.fetch_add(1, Ordering::Relaxed);
+        let mut backup_name = OsString::from(".oms-backup-");
+        backup_name.push(file_name);
+        backup_name.push(format!("-{}-{seq}.old", std::process::id()));
+        let backup_path = parent.join(backup_name);
+        match fs::symlink_metadata(&backup_path) {
+            Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(backup_path),
+            Ok(_) => {}
+            Err(err) => return Err(SessionOpsError::from(err)),
+        }
+    }
+    Err(SessionOpsError::from(io::Error::new(
+        io::ErrorKind::AlreadyExists,
+        "exhausted backup filename attempts while replacing executable",
+    )))
+}
+
+#[cfg(any(windows, test))]
+#[derive(Clone, Copy)]
+struct MoveAsideContext<'a> {
+    temp_path: &'a Path,
+    target_path: &'a Path,
+    parent: &'a Path,
+    file_name: &'a OsStr,
+    counter: &'a AtomicU64,
+}
+
+#[cfg(any(windows, test))]
+fn replace_executable_with_move_aside<FDirect, FRename, FRemove>(
+    ctx: MoveAsideContext<'_>,
+    mut direct_rename: FDirect,
+    mut durable_rename: FRename,
+    mut remove_backup: FRemove,
+) -> Result<(), SessionOpsError>
+where
+    FDirect: FnMut(&Path, &Path) -> io::Result<()>,
+    FRename: FnMut(&Path, &Path) -> io::Result<()>,
+    FRemove: FnMut(&Path) -> io::Result<()>,
+{
+    match direct_rename(ctx.temp_path, ctx.target_path) {
+        Ok(()) => return Ok(()),
+        Err(first_err) if is_live_executable_replace_error(&first_err) => {
+            match fs::symlink_metadata(ctx.target_path) {
+                Ok(meta) if meta.file_type().is_file() => {}
+                Err(meta_err) if meta_err.kind() == io::ErrorKind::NotFound => {
+                    return durable_rename(ctx.temp_path, ctx.target_path)
+                        .map_err(SessionOpsError::from);
+                }
+                Ok(_) | Err(_) => return Err(SessionOpsError::from(first_err)),
+            }
+        }
+        Err(_) => {
+            return durable_rename(ctx.temp_path, ctx.target_path).map_err(SessionOpsError::from);
+        }
+    }
+
+    let backup_path = allocate_unique_backup_path_with_seq(ctx.parent, ctx.file_name, ctx.counter)?;
+    durable_rename(ctx.target_path, &backup_path).map_err(SessionOpsError::from)?;
+
+    let promote_result = reject_symlink_ancestors(ctx.parent, false, "update binary")
+        .and_then(|()| reject_unsafe_update_target(ctx.target_path))
+        .and_then(|()| {
+            durable_rename(ctx.temp_path, ctx.target_path).map_err(SessionOpsError::from)
+        });
+
+    if let Err(promote_err) = promote_result {
+        drop(durable_rename(&backup_path, ctx.target_path));
+        return Err(promote_err);
+    }
+
+    drop(remove_backup(&backup_path));
+    Ok(())
 }
 
 fn reject_unsafe_update_target(target_path: &Path) -> Result<(), SessionOpsError> {
@@ -458,7 +586,7 @@ fn reject_unsafe_update_target(target_path: &Path) -> Result<(), SessionOpsError
             }
             Ok(())
         }
-        Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(err) if err.kind() == io::ErrorKind::NotFound => Ok(()),
         Err(err) => Err(SessionOpsError::from(err)),
     }
 }
@@ -562,11 +690,7 @@ impl<T: ReleaseTransport> SelfUpdater<T> {
     }
 }
 
-fn write_and_sync_executable(temp_path: &Path, bytes: &[u8]) -> Result<(), SessionOpsError> {
-    let mut file = File::options()
-        .write(true)
-        .create_new(true)
-        .open(temp_path)?;
+fn write_and_sync_executable(mut file: File, bytes: &[u8]) -> Result<(), SessionOpsError> {
     file.write_all(bytes)?;
     #[cfg(unix)]
     {
@@ -633,4 +757,142 @@ fn validate_asset_filename(name: &str) -> Result<(), SessionOpsError> {
         });
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use tempfile::TempDir;
+
+    use super::*;
+
+    #[test]
+    fn move_aside_replaces_locked_executable_and_tolerates_locked_backup_cleanup() {
+        let temp_dir = TempDir::new().unwrap();
+        let parent = temp_dir.path();
+        let target = parent.join("oms.exe");
+        let staged = parent.join("staged.tmp");
+        fs::write(&target, b"old-running-exe").unwrap();
+        fs::write(&staged, b"new-verified-exe").unwrap();
+
+        let local_seq = AtomicU64::new(1);
+        let mut recorded_backup: Option<PathBuf> = None;
+        replace_executable_with_move_aside(
+            MoveAsideContext {
+                temp_path: &staged,
+                target_path: &target,
+                parent,
+                file_name: OsStr::new("oms.exe"),
+                counter: &local_seq,
+            },
+            |_from, _to| {
+                Err(io::Error::new(
+                    io::ErrorKind::PermissionDenied,
+                    "Access is denied (running SEC_IMAGE)",
+                ))
+            },
+            |from, to| fs::rename(from, to),
+            |backup| {
+                recorded_backup = Some(backup.to_path_buf());
+                Err(io::Error::new(
+                    io::ErrorKind::PermissionDenied,
+                    "running backup cannot be unlinked until process exit",
+                ))
+            },
+        )
+        .unwrap();
+
+        assert_eq!(fs::read(&target).unwrap(), b"new-verified-exe");
+        assert!(!staged.exists());
+        let backup = recorded_backup.unwrap();
+        assert_eq!(fs::read(&backup).unwrap(), b"old-running-exe");
+    }
+
+    #[test]
+    fn move_aside_rolls_back_original_executable_when_promotion_fails() {
+        let temp_dir = TempDir::new().unwrap();
+        let parent = temp_dir.path();
+        let target = parent.join("oms.exe");
+        let staged = parent.join("staged.tmp");
+        fs::write(&target, b"original-binary").unwrap();
+        fs::write(&staged, b"replacement-binary").unwrap();
+
+        let local_seq = AtomicU64::new(1);
+        let mut rename_calls = 0usize;
+        let err = replace_executable_with_move_aside(
+            MoveAsideContext {
+                temp_path: &staged,
+                target_path: &target,
+                parent,
+                file_name: OsStr::new("oms.exe"),
+                counter: &local_seq,
+            },
+            |_from, _to| Err(io::Error::new(io::ErrorKind::PermissionDenied, "locked")),
+            |from, to| {
+                rename_calls = rename_calls.saturating_add(1);
+                if rename_calls == 2 {
+                    return Err(io::Error::other("simulated promotion failure"));
+                }
+                fs::rename(from, to)
+            },
+            |path| fs::remove_file(path),
+        )
+        .unwrap_err();
+
+        assert!(matches!(err, SessionOpsError::Io(_)));
+        assert_eq!(fs::read(&target).unwrap(), b"original-binary");
+        assert_eq!(fs::read(&staged).unwrap(), b"replacement-binary");
+    }
+
+    #[test]
+    fn move_aside_skips_preexisting_backup_collision_without_overwriting_it() {
+        let temp_dir = TempDir::new().unwrap();
+        let parent = temp_dir.path();
+        let target = parent.join("oms.exe");
+        let staged = parent.join("staged.tmp");
+        fs::write(&target, b"old-binary").unwrap();
+        fs::write(&staged, b"new-binary").unwrap();
+
+        let local_seq = AtomicU64::new(1);
+        let preexisting = parent.join(format!(".oms-backup-oms.exe-{}-1.old", std::process::id()));
+        fs::write(&preexisting, b"keep-preexisting-backup").unwrap();
+
+        replace_executable_with_move_aside(
+            MoveAsideContext {
+                temp_path: &staged,
+                target_path: &target,
+                parent,
+                file_name: OsStr::new("oms.exe"),
+                counter: &local_seq,
+            },
+            |_from, _to| Err(io::Error::new(io::ErrorKind::PermissionDenied, "locked")),
+            |from, to| fs::rename(from, to),
+            |path| fs::remove_file(path),
+        )
+        .unwrap();
+
+        assert_eq!(fs::read(&target).unwrap(), b"new-binary");
+        assert_eq!(fs::read(&preexisting).unwrap(), b"keep-preexisting-backup");
+    }
+
+    #[test]
+    fn unique_temp_executable_skips_existing_staging_collisions_without_unlinking_them() {
+        let temp_dir = TempDir::new().unwrap();
+        let parent = temp_dir.path();
+        let local_seq = AtomicU64::new(1);
+
+        let colliding_one = parent.join(format!(".oms-update-oms-{}-1.tmp", std::process::id()));
+        let colliding_two = parent.join(format!(".oms-update-oms-{}-2.tmp", std::process::id()));
+        fs::write(&colliding_one, b"preexisting-file-one").unwrap();
+        fs::write(&colliding_two, b"preexisting-file-two").unwrap();
+
+        let (file, chosen_path) =
+            create_unique_temp_executable_with_seq(parent, OsStr::new("oms"), &local_seq).unwrap();
+        drop(file);
+
+        assert_ne!(chosen_path, colliding_one);
+        assert_ne!(chosen_path, colliding_two);
+        assert!(chosen_path.exists());
+        assert_eq!(fs::read(&colliding_one).unwrap(), b"preexisting-file-one");
+        assert_eq!(fs::read(&colliding_two).unwrap(), b"preexisting-file-two");
+    }
 }

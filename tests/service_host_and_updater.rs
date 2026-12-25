@@ -1064,3 +1064,75 @@ fn service_manifest_debug_redacts_endpoint_quoted_argument_secrets_and_compact_j
     let clean_debug = format!("{clean_manifest:?}");
     assert!(clean_debug.contains("/run/user/1000/oms-work.sock"));
 }
+
+#[test]
+fn updater_handles_preexisting_temp_collision_and_replaces_running_executable_in_place() {
+    const CHILD_ENV: &str = "OMS_TEST_LIVE_SELF_REPLACE_CHILD";
+    const FRESH_PAYLOAD: &[u8] = b"verified-replacement-executable-bytes";
+
+    if std::env::var_os(CHILD_ENV).is_some() {
+        let running_exe = std::env::current_exe().expect("resolve copied child executable");
+        let parent = running_exe.parent().expect("child exe parent");
+        let file_name = running_exe
+            .file_name()
+            .expect("child exe file name")
+            .to_string_lossy()
+            .into_owned();
+        let colliding_temp = parent.join(format!(
+            ".oms-update-{file_name}-{}-1.tmp",
+            std::process::id()
+        ));
+        fs::write(&colliding_temp, b"keep-preexisting-temp-file")
+            .expect("seed colliding temp file for first sequence number");
+
+        let digest = ContentDigest::sha256_of(FRESH_PAYLOAD);
+        let report = apply_verified_binary_update(
+            &running_exe,
+            FRESH_PAYLOAD,
+            u64::try_from(FRESH_PAYLOAD.len()).unwrap(),
+            &digest,
+        )
+        .expect("updating running executable with colliding seq-1 temp must succeed");
+
+        assert_eq!(
+            report.bytes_written,
+            u64::try_from(FRESH_PAYLOAD.len()).unwrap()
+        );
+        assert_eq!(
+            fs::read(&colliding_temp).expect("read preexisting temp file"),
+            b"keep-preexisting-temp-file",
+            "pre-existing colliding temp file must remain untouched"
+        );
+        return;
+    }
+
+    let temp_dir = TempDir::new().expect("tempdir");
+    let current_test_exe = std::env::current_exe().expect("current test executable");
+    let copied_name = if cfg!(windows) {
+        "oms-live-copy.exe"
+    } else {
+        "oms-live-copy"
+    };
+    let copied_exe = temp_dir.path().join(copied_name);
+    fs::copy(&current_test_exe, &copied_exe).expect("copy test executable into temp dir");
+
+    let output = std::process::Command::new(&copied_exe)
+        .env(CHILD_ENV, "1")
+        .args([
+            "--exact",
+            "updater_handles_preexisting_temp_collision_and_replaces_running_executable_in_place",
+            "--nocapture",
+        ])
+        .output()
+        .expect("spawn copied executable for live self-update test");
+    assert!(
+        output.status.success(),
+        "live self-update child failed:\nstdout: {}\nstderr: {}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert_eq!(
+        fs::read(&copied_exe).expect("read replaced executable"),
+        FRESH_PAYLOAD
+    );
+}
