@@ -1439,6 +1439,41 @@ fn error_redactor_scrubs_quoted_key_values_compact_json_secrets_and_embedded_url
     }
 }
 
+#[test]
+fn archive_indexes_native_oms_sessions_and_rejects_oms_foreign_jsonl_tailing() {
+    let mut archive = TranscriptArchive::open_in_memory().expect("open in-memory archive");
+    let mut oms_session = build_sample_session(
+        "oms-native-sess-1",
+        "/workspace/oms-next",
+        "Native OMS Archive Check",
+        1_766_300_100_000,
+        "Inspect native_oms_archive_sentinel token",
+        "Confirmed native OMS indexing works cleanly.",
+    );
+    oms_session.source = ForeignSource::Oms;
+
+    let report = archive
+        .index_session(&oms_session)
+        .expect("index native OMS session");
+    assert_eq!(report.messages_indexed, 2);
+    assert!(!report.skipped_unchanged);
+
+    let hits = archive
+        .search_archive(&ArchiveSearchQuery::new("native_oms_archive_sentinel"))
+        .expect("search archived native OMS session");
+    assert_eq!(hits.len(), 1);
+    assert_eq!(hits[0].session_id.as_str(), "oms-native-sess-1");
+    assert_eq!(hits[0].source, ForeignSource::Oms);
+
+    let temp_dir = TempDir::new().expect("tempdir");
+    let jsonl_path = temp_dir.path().join("native.jsonl");
+    fs::write(&jsonl_path, "{}\n").expect("write dummy jsonl");
+    let tail_err = archive
+        .index_jsonl_file(ForeignSource::Oms, &jsonl_path, &ImportLimits::default())
+        .expect_err("index_jsonl_file must reject ForeignSource::Oms");
+    assert!(matches!(tail_err, SessionOpsError::InvalidInput(_)));
+}
+
 fn build_sample_session(
     id: &str,
     cwd: &str,

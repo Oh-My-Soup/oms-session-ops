@@ -307,7 +307,13 @@ pub(crate) fn is_windows_reserved_stem(component: &str) -> bool {
     WINDOWS_RESERVED_NAMES.contains(&lower.as_str())
 }
 
-/// Supported external session sources for [`crate::importers`].
+/// Originating session source for [`ImportedSession`] records, offline HTML exports, and archive
+/// search hits.
+///
+/// External coding-agent sources ([`Self::Claude`], [`Self::Codex`], [`Self::Antigravity`]) are
+/// accepted by [`crate::importers`]. [`Self::Oms`] represents a native OMS session (for example
+/// when exporting or indexing OMS-managed sessions) and is rejected by foreign-transcript
+/// importers.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum ForeignSource {
@@ -317,18 +323,22 @@ pub enum ForeignSource {
     Codex,
     /// Google Antigravity CLI (`@agy`).
     Antigravity,
+    /// Native OMS session (`@oms`).
+    Oms,
 }
 
 impl ForeignSource {
-    /// Parse a CLI source tag (`@claude`, `claude`, `@codex`, `codex`, `@agy`, `agy`, `antigravity`).
+    /// Parse a source tag or slug (`@claude`, `claude`, `@codex`, `codex`, `@agy`, `agy`,
+    /// `antigravity`, `@oms`, `oms`).
     pub fn parse_tag(raw: &str) -> Result<Self, SessionOpsError> {
         let normalized = raw.trim().to_ascii_lowercase();
         match normalized.as_str() {
             "@claude" | "claude" => Ok(Self::Claude),
             "@codex" | "codex" => Ok(Self::Codex),
             "@agy" | "agy" | "antigravity" => Ok(Self::Antigravity),
+            "@oms" | "oms" => Ok(Self::Oms),
             _ => Err(SessionOpsError::InvalidInput(format!(
-                "unsupported foreign session source `{raw}` (expected @claude, @codex, or @agy)"
+                "unsupported session source `{raw}` (expected @claude, @codex, @agy, or @oms)"
             ))),
         }
     }
@@ -339,6 +349,7 @@ impl ForeignSource {
             Self::Claude => "@claude",
             Self::Codex => "@codex",
             Self::Antigravity => "@agy",
+            Self::Oms => "@oms",
         }
     }
 
@@ -348,6 +359,7 @@ impl ForeignSource {
             Self::Claude => "Claude Code",
             Self::Codex => "OpenAI Codex",
             Self::Antigravity => "Antigravity",
+            Self::Oms => "OMS",
         }
     }
 
@@ -357,6 +369,7 @@ impl ForeignSource {
             Self::Claude => "claude",
             Self::Codex => "codex",
             Self::Antigravity => "antigravity",
+            Self::Oms => "oms",
         }
     }
 }
@@ -579,12 +592,13 @@ pub struct SubagentTrace {
     pub messages: Vec<ImportedMessage>,
 }
 
-/// Normalized session imported from an external coding agent (`@claude`, `@codex`, `@agy`).
+/// Normalized session record from an external coding agent (`@claude`, `@codex`, `@agy`) or a
+/// native OMS session (`@oms`).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ImportedSession {
     /// Typed session identifier.
     pub id: ImportedSessionId,
-    /// Originating external tool.
+    /// Originating session source.
     pub source: ForeignSource,
     /// Optional user or auto-generated session title.
     pub title: Option<String>,
