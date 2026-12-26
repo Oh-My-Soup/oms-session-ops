@@ -298,6 +298,13 @@ fn html_export_renders_offline_themed_viewer_with_branches_tools_and_subagents()
     let written = write_session_html_file(&session, &out_file, &options).expect("write HTML");
     assert_eq!(written, html.len());
     assert_eq!(fs::read_to_string(&out_file).expect("read HTML"), html);
+
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let mode = fs::metadata(&out_file).unwrap().permissions().mode();
+        assert_eq!(mode & 0o777, 0o600);
+    }
 }
 
 #[test]

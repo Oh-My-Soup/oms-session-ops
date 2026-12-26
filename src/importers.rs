@@ -351,15 +351,15 @@ pub fn import_session_from_confined_root(
 }
 
 /// Best-effort detection of which external source produced a JSONL or JSON transcript snippet.
+///
+/// Looks at the first 64 records of the first 256 KiB.
 pub fn detect_foreign_source(input: &str) -> Option<ForeignSource> {
-    let preview_limits = ImportLimits {
-        max_input_bytes: 256 * 1024,
-        max_lines: 64,
-        ..ImportLimits::default()
-    };
-    let slice = truncate_str_prefix(input, preview_limits.max_input_bytes);
-    let records = parse_bounded_json_records(slice, &preview_limits).ok()?;
-    for record in &records {
+    const PREVIEW_BYTES: usize = 256 * 1024;
+    const PREVIEW_RECORDS: usize = 64;
+
+    let slice = truncate_str_prefix(input, PREVIEW_BYTES);
+    let records = parse_bounded_json_records(slice, &ImportLimits::default()).ok()?;
+    for record in records.iter().take(PREVIEW_RECORDS) {
         let Some(obj) = record.value.as_object() else {
             continue;
         };

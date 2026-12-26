@@ -12,11 +12,155 @@ use oms_session_ops::{
     ImportedMessage, ImportedMessageId, ImportedSession, ImportedSessionId,
     MAX_ERROR_DIAGNOSTIC_BYTES, MessageContentBlock, MessageRole, PseudonymStyle,
     REDACTED_SECRET_PLACEHOLDER, SecretSalt, SessionAnonymizer, SessionOpsError, SubagentTrace,
-    TextAnonymizePolicy, TranscriptArchive, export_session_to_html, import_session_from_str,
-    parse_dump_command, redact_diagnostic_text,
+    TextAnonymizePolicy, TranscriptArchive, detect_foreign_source, export_session_to_html,
+    import_session_from_str, parse_dump_command, redact_diagnostic_text,
 };
 use serde_json::json;
 use tempfile::TempDir;
+
+fn sample_anonymizer() -> SessionAnonymizer {
+    let salt = SecretSalt::new(b"config-file-salt").expect("salt");
+    let mut config = AnonymizerConfig::with_salt(salt);
+    config.known_usernames.push("alice".to_owned());
+    config.known_hostnames.push("alice-laptop".to_owned());
+    SessionAnonymizer::new(config)
+}
+
+#[test]
+fn anonymizer_masks_secrets_in_config_files() {
+    for (text, leaked) in [
+        (
+            "[default]\naws_secret_access_key = wJalrXUtnFEMI/K7MDENG\nregion = eu-west-1",
+            "wJalr",
+        ),
+        ("password: S3cret", "S3cret"),
+        ("  - db.password: S3cret # note", "S3cret"),
+        ("password: correct horse battery", "battery"),
+        ("password = \"S3cret\"", "S3cret"),
+        ("password=\"two words\"", "words"),
+        ("db = { user = \"bob\", password = \"S3cret\" }", "S3cret"),
+        ("password =S3cret", "S3cret"),
+        ("app.yml:3:client_secret: S3cret", "S3cret"),
+        (r#"{\"password\": \"S3cret\"}"#, "S3cret"),
+        ("\"password\" : \"S3cret\"", "S3cret"),
+    ] {
+        let out = sample_anonymizer().anonymize_text(text);
+        assert!(!out.contains(leaked), "`{text}` leaked: {out}");
+        assert!(out.contains("secret_1"), "`{text}`: {out}");
+    }
+
+    for unchanged in [
+        "max_tokens = 4096",
+        "requires_password: false",
+        "let kind = Token::new(3);",
+        "error in secret.rs:12",
+        "if token == other",
+    ] {
+        assert_eq!(sample_anonymizer().anonymize_text(unchanged), unchanged);
+    }
+}
+
+#[test]
+fn anonymizer_masks_tokens_by_their_prefix() {
+    // The parts are joined here, so that secret scanners do not report this file.
+    for (prefix, rest) in [
+        ("sk_live_", "51HxAbCdEfGhIjKlMnOpQrSt"),
+        ("rk_test_", "51HxAbCdEfGhIjKlMnOpQrSt"),
+        ("whsec_", "AbCdEfGhIjKlMnOpQrStUvWx"),
+        ("hf_", "AbCdEfGhIjKlMnOpQrStUvWxYz"),
+        ("xai-", "AbCdEfGhIjKlMnOpQrStUvWx"),
+        ("gsk_", "AbCdEfGhIjKlMnOpQrStUvWx"),
+        (
+            "eyJ",
+            "0eXAiOiJKV1QiLCJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxIn0.c2ln",
+        ),
+    ] {
+        let out = sample_anonymizer().anonymize_text(&format!("used ({prefix}{rest}) here"));
+        assert_eq!(out, "used (secret_1) here", "{prefix}");
+    }
+
+    let code = "call hf_hub_download first";
+    assert_eq!(sample_anonymizer().anonymize_text(code), code);
+}
+
+#[test]
+fn anonymizer_finds_known_names_and_paths_inside_longer_words() {
+    for text in [
+        "-rw-r--r-- 1 alice staff 12 Dec 24 notes",
+        "open(\"/home/alice/x\")",
+        "alice:x:1000:1000::/home/alice:/bin/bash",
+        "chown(Alice,staff)",
+        "at alice-laptop.local",
+    ] {
+        let out = sample_anonymizer().anonymize_text(text);
+        assert!(!out.to_lowercase().contains("alice"), "`{text}`: {out}");
+    }
+    assert_eq!(
+        sample_anonymizer().anonymize_text("open(\"/home/bob/x\")"),
+        "open(\"/home/user_1/repo_1\")"
+    );
+    let other = "malice and chalice";
+    assert_eq!(sample_anonymizer().anonymize_text(other), other);
+}
+
+#[test]
+fn archive_indexes_a_long_codex_file_also_after_a_pass_with_the_wrong_source() {
+    let line = r#"{"timestamp":"2026-12-24T10:00:00Z","type":"response_item","payload":{"type":"message","role":"user","content":[{"type":"input_text","text":"find the zebra"}]}}"#;
+    let transcript = format!("{line}\n").repeat(100);
+    assert_eq!(
+        detect_foreign_source(&transcript),
+        Some(ForeignSource::Codex)
+    );
+
+    let temp_dir = TempDir::new().expect("tempdir");
+    let path = temp_dir.path().join("rollout.jsonl");
+    fs::write(&path, &transcript).expect("write transcript");
+    let mut archive = TranscriptArchive::open_in_memory().expect("archive");
+    let limits = ImportLimits::default();
+
+    let wrong = archive
+        .index_jsonl_file(ForeignSource::Claude, &path, &limits)
+        .expect("wrong source finds nothing");
+    assert_eq!((wrong.messages_added, wrong.indexed_offset), (0, 0));
+    assert_eq!(archive.stats().expect("stats").session_count, 0);
+
+    let right = archive
+        .index_jsonl_file(ForeignSource::Codex, &path, &limits)
+        .expect("right source");
+    assert!(right.messages_added > 0);
+}
+
+#[test]
+fn archive_keeps_the_messages_of_two_files_with_the_same_session_id() {
+    let temp_dir = TempDir::new().expect("tempdir");
+    let mut archive = TranscriptArchive::open_in_memory().expect("archive");
+    for (file, sidechain, text) in [
+        ("parent.jsonl", false, "parent question"),
+        ("skipped.jsonl", true, "sidechain question"),
+        ("agent.jsonl", false, "agent question"),
+    ] {
+        let path = temp_dir.path().join(file);
+        let record = json!({
+            "type": "user",
+            "uuid": "u1",
+            "sessionId": "shared",
+            "isSidechain": sidechain,
+            "timestamp": "2026-12-24T10:00:00Z",
+            "message": { "role": "user", "content": text },
+        });
+        fs::write(&path, format!("{record}\n")).expect("write transcript");
+        archive
+            .index_jsonl_file(ForeignSource::Claude, &path, &ImportLimits::default())
+            .expect("index file");
+    }
+
+    let hits = archive
+        .search_archive(&ArchiveSearchQuery::new("question"))
+        .expect("search");
+    assert_eq!(hits.len(), 2);
+    let stats = archive.stats().expect("stats");
+    assert_eq!((stats.session_count, stats.message_count), (1, 2));
+}
 
 #[test]
 fn dump_command_parser_handles_all_anon_and_output_flags() {

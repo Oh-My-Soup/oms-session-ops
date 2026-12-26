@@ -147,6 +147,44 @@ fn skill_registry_manager_supports_full_crud_lifecycle_and_tamper_detection() {
 }
 
 #[test]
+fn skill_registry_keeps_a_hand_written_folder_unless_overwrite_is_set() {
+    let temp_dir = TempDir::new().expect("tempdir");
+    let manager =
+        SkillRegistryManager::open(&temp_dir.path().join("skills")).expect("open registry");
+    let own_dir = manager.root().join("rust-audit");
+    let own_file = own_dir.join("notes.md");
+    fs::create_dir(&own_dir).expect("create own skill");
+    fs::write(&own_file, "hand-written").expect("write own skill");
+    let name = SkillName::new("rust-audit").expect("name");
+    let bundle = SkillBundle::from_markdown(SAMPLE_SKILL_MD);
+
+    assert!(!manager.remove(&name).expect("remove unregistered skill"));
+    assert_eq!(fs::read_to_string(&own_file).unwrap(), "hand-written");
+
+    let refused = manager
+        .install(&bundle, &InstallSkillOptions::default())
+        .expect_err("a folder without a registry entry must not be replaced");
+    assert!(matches!(refused, SessionOpsError::AlreadyExists(_)));
+    assert_eq!(fs::read_to_string(&own_file).unwrap(), "hand-written");
+
+    let overwrite = InstallSkillOptions {
+        overwrite: true,
+        ..InstallSkillOptions::default()
+    };
+    manager
+        .install(&bundle, &overwrite)
+        .expect("explicit overwrite");
+    assert!(!own_file.exists());
+    assert!(manager.list().expect("list")[0].integrity_verified);
+    let mut entries: Vec<String> = fs::read_dir(manager.root())
+        .unwrap()
+        .map(|entry| entry.unwrap().file_name().into_string().unwrap())
+        .collect();
+    entries.sort();
+    assert_eq!(entries, ["registry.json", "rust-audit"]);
+}
+
+#[test]
 fn skill_registry_enforces_script_approval_digest_match_and_directory_confinement() {
     let temp_dir = TempDir::new().expect("tempdir");
     let skills_root = temp_dir.path().join("skills");

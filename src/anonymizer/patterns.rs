@@ -34,13 +34,24 @@ const UNAMBIGUOUS_SECRET_PREFIXES: &[&str] = &[
     "xoxb-",
     "xoxp-",
     "xoxa-",
+    "xoxr-",
+    "xoxs-",
     "glpat-",
     "npm_",
+    "sk_live_",
+    "sk_test_",
+    "rk_live_",
+    "rk_test_",
+    "whsec_",
     "eyJhbGciOi",
 ];
 
 /// Shorter credential prefixes requiring at least 12 total bytes to avoid benign false positives.
-const GENERAL_SECRET_PREFIXES: &[&str] = &["sk-", "AIza", "AKIA", "ASIA"];
+const GENERAL_SECRET_PREFIXES: &[&str] = &["sk-", "AIza", "AKIA", "ASIA", "xai-", "gsk_", "SG."];
+
+/// Prefix of a Hugging Face token. The rest has only letters and digits, unlike in function names
+/// as `hf_hub_download`.
+const HUGGING_FACE_PREFIX: &str = "hf_";
 
 /// Sensitive HTTP header names (lowercase without trailing `:`).
 const SENSITIVE_HEADER_NAMES: &[&str] = &[
@@ -172,7 +183,7 @@ pub(crate) fn leading_open_quote(word: &str) -> Option<char> {
     }
 }
 
-fn value_starts_and_closes_quote(value: &str) -> bool {
+pub(crate) fn value_starts_and_closes_quote(value: &str) -> bool {
     let Some(first) = value.chars().next() else {
         return false;
     };
@@ -284,16 +295,35 @@ pub(crate) fn is_secret_token(core: &str) -> bool {
     {
         return true;
     }
+    if is_json_web_token(core) || is_hugging_face_token(core) {
+        return true;
+    }
     core.len() >= 12
         && GENERAL_SECRET_PREFIXES
             .iter()
             .any(|prefix| core.starts_with(prefix))
 }
 
+/// A JSON Web Token: at least three base64url parts, the first of which encodes `{"`.
+fn is_json_web_token(core: &str) -> bool {
+    core.starts_with("eyJ")
+        && core.len() >= 20
+        && core.matches('.').count() >= 2
+        && core
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_' | b'.'))
+}
+
+fn is_hugging_face_token(core: &str) -> bool {
+    core.strip_prefix(HUGGING_FACE_PREFIX).is_some_and(|rest| {
+        rest.len() >= 9 && rest.bytes().all(|byte| byte.is_ascii_alphanumeric())
+    })
+}
+
 pub(crate) fn contains_embedded_secret_prefix(text: &str) -> bool {
     UNAMBIGUOUS_SECRET_PREFIXES
         .iter()
-        .chain(["AIza", "AKIA", "ASIA"].iter())
+        .chain(["AIza", "AKIA", "ASIA", "xai-", "gsk_", HUGGING_FACE_PREFIX].iter())
         .any(|prefix| {
             text.find(prefix)
                 .is_some_and(|pos| text.len().saturating_sub(pos) >= prefix.len().saturating_add(3))
@@ -347,6 +377,103 @@ pub(crate) fn is_secret_assignment_key(key: &str) -> bool {
         || lower.contains("authorization")
         || lower.contains("bearer")
         || matches!(lower.as_str(), "auth" | "sig" | "key" | "jwt")
+}
+
+/// A word that assigns a secret, as `password=x`, `password:` or `app.yml:3:password=x`.
+pub(crate) struct SecretAssignment<'a> {
+    /// What stands before the name. It can hold personal data.
+    pub(crate) head: &'a str,
+    /// The name and the separator.
+    pub(crate) name: &'a str,
+    /// The value, or empty if it is the next word.
+    pub(crate) value: &'a str,
+}
+
+pub(crate) fn split_secret_assignment(word: &str) -> Option<SecretAssignment<'_>> {
+    if word.contains("://") {
+        return None;
+    }
+    word.match_indices([':', '='])
+        .find_map(|(position, separator)| secret_assignment_at(word, position, separator))
+}
+
+fn secret_assignment_at<'a>(
+    word: &'a str,
+    position: usize,
+    separator: &str,
+) -> Option<SecretAssignment<'a>> {
+    let (before, from_separator) = word.split_at_checked(position)?;
+    let (head, name) = split_secret_name(before)?;
+    // `secret.rs:12` is a place in a file.
+    if separator == ":" && split_known_extension(name).is_some() {
+        return None;
+    }
+
+    let separator_len = if from_separator.starts_with(":=") || from_separator.starts_with("=>") {
+        2
+    } else {
+        1
+    };
+    let value = from_separator.get(separator_len..)?;
+    // `Token::new` and `token==other` assign nothing.
+    if value.starts_with([':', '=']) {
+        return None;
+    }
+    let name = word.get(head.len()..word.len().checked_sub(value.len())?)?;
+    Some(SecretAssignment { head, name, value })
+}
+
+/// Split `text` into what stands before the name of a secret and that name, with its quotes.
+pub(crate) fn split_secret_name(text: &str) -> Option<(&str, &str)> {
+    // A backslash is part of a quote in JSON inside a string.
+    let unquoted = text.trim_end_matches(['"', '\'', '`', '\\']);
+    let is_key_char = |ch: char| ch.is_ascii_alphanumeric() || matches!(ch, '_' | '-' | '.');
+    let head_len = unquoted.trim_end_matches(is_key_char).len();
+    let (head, name) = text.split_at_checked(head_len)?;
+    let key = unquoted.get(head_len..)?;
+    // Counts, as `max_tokens`, are not secret.
+    if !is_assignment_key(key)
+        || !is_secret_assignment_key(key)
+        || key.to_ascii_lowercase().ends_with("tokens")
+    {
+        return None;
+    }
+
+    let place = head.trim_end_matches(['(', '[', '{', '"', '\'', '`', '\\', '+']);
+    (place.is_empty() || place.ends_with(':')).then_some((head, name))
+}
+
+/// The quote that `head` opens before `name` and that `name` does not close.
+pub(crate) fn quote_open_before(head: &str, name: &str) -> Option<char> {
+    let quote = head
+        .chars()
+        .next_back()
+        .filter(|ch| matches!(ch, '"' | '\''))?;
+    (!name.contains(quote)).then_some(quote)
+}
+
+/// Whether the next word of `rest` is or starts with a separator, as in `password = x`.
+pub(crate) fn starts_with_separator(rest: &str) -> bool {
+    let Some(next) = rest.split_whitespace().next() else {
+        return false;
+    };
+    matches!(next, ":" | ":=") || (next.starts_with('=') && !next.starts_with("=="))
+}
+
+/// Whether a value after the name of a secret is a plain YAML, TOML or JSON literal.
+pub(crate) fn is_plain_literal(word: &str) -> bool {
+    let value = word.trim_end_matches([',', ';', '}', ')']);
+    ["true", "false", "null"]
+        .iter()
+        .any(|literal| value.eq_ignore_ascii_case(literal))
+}
+
+/// Characters between the names, strings and paths in a piece of code.
+pub(crate) const fn is_code_delimiter(ch: char) -> bool {
+    matches!(
+        ch,
+        '(' | ')' | '[' | ']' | '{' | '}' | '<' | '>' | '"' | '\'' | '`' | ',' | ';' | '|'
+    )
 }
 
 pub(crate) fn looks_like_url(core: &str) -> bool {
@@ -730,12 +857,14 @@ fn matches_configured_pii(text: &str, config: &AnonymizerConfig) -> bool {
 }
 
 fn contains_bounded_identifier_match(haystack: &str, needle: &str) -> bool {
-    let mut search_start: usize = 0;
+    find_bounded_identifier(haystack, needle, 0).is_some()
+}
+
+/// Find `needle` at or after `from`, with no ASCII letter or digit directly before or after it.
+pub(crate) fn find_bounded_identifier(haystack: &str, needle: &str, from: usize) -> Option<usize> {
+    let mut search_start = from;
     while let Some(slice) = haystack.get(search_start..) {
-        let Some(rel_pos) = slice.find(needle) else {
-            return false;
-        };
-        let abs_start = search_start.saturating_add(rel_pos);
+        let abs_start = search_start.saturating_add(slice.find(needle)?);
         let abs_end = abs_start.saturating_add(needle.len());
         let left_ok = abs_start == 0
             || haystack
@@ -748,7 +877,7 @@ fn contains_bounded_identifier_match(haystack: &str, needle: &str) -> bool {
                 .get(abs_end)
                 .is_some_and(|byte| !byte.is_ascii_alphanumeric());
         if left_ok && right_ok {
-            return true;
+            return Some(abs_start);
         }
         let next_step = haystack
             .get(abs_start..)
@@ -756,5 +885,5 @@ fn contains_bounded_identifier_match(haystack: &str, needle: &str) -> bool {
             .map_or(1, char::len_utf8);
         search_start = abs_start.saturating_add(next_step);
     }
-    false
+    None
 }

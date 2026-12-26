@@ -15,7 +15,7 @@ use std::{
     path::Path,
 };
 
-use oms_platform_user::replace_public_file;
+use oms_platform_user::private;
 
 pub use crate::export_html::{
     escape::{
@@ -181,6 +181,10 @@ pub fn export_session_to_html(
 
 /// Export an [`ImportedSession`] and atomically write the resulting HTML file to `output_path`.
 ///
+/// The file is readable by its owner only, because it holds the whole transcript with reasoning
+/// and tool output. Pass a session from [`crate::SessionAnonymizer::anonymize_session`] for a
+/// file that is meant for others.
+///
 /// Refuses symlinks at `output_path` or any ancestor directory via ancestor symlink validation and
 /// `oms-platform-user`.
 pub fn write_session_html_file(
@@ -203,7 +207,7 @@ pub fn write_session_html_file(
     let html = export_session_to_html(session, options)?;
     reject_symlink_ancestors(parent, false, "write HTML session export")?;
     reject_unsafe_export_target(output_path)?;
-    replace_public_file(output_path, html.as_bytes()).map_err(|err| {
+    private::replace_file(output_path, html.as_bytes()).map_err(|err| {
         if fs::symlink_metadata(output_path).is_ok_and(|meta| meta.file_type().is_symlink())
             || err.to_string().contains("is a symlink")
         {

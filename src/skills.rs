@@ -430,15 +430,11 @@ impl SkillRegistryManager {
             "install skill",
         )?;
         let skill_dir = self.confined_skill_dir(&name)?;
-        if path_entry_exists_nofollow(&skill_dir)? {
-            remove_confined_tree(&self.boundary, &skill_dir)?;
-        }
-        create_confined_dir_all(&self.boundary, &skill_dir)?;
-
-        let write_result = write_bundle_files(&self.boundary, &skill_dir, &bundle.files);
-        if let Err(err) = write_result {
-            drop(remove_confined_tree(&self.boundary, &skill_dir));
-            return Err(err);
+        let is_registered = state.skills.contains_key(&name);
+        if !is_registered && !options.overwrite && path_entry_exists_nofollow(&skill_dir)? {
+            return Err(SessionOpsError::AlreadyExists(format!(
+                "a folder for skill `{name}` exists, but this registry did not install it; enable overwrite to replace it"
+            )));
         }
 
         let preserved_enabled = state
@@ -463,8 +459,70 @@ impl SkillRegistryManager {
         };
 
         state.skills.insert(name, record.clone());
-        self.save_state(&state)?;
+        self.swap_in_bundle(&skill_dir, &bundle.files, &state)?;
         Ok(record)
+    }
+
+    /// Put `files` in place of `skill_dir` and save `state`. If that fails, the old folder and the
+    /// old registry stay.
+    fn swap_in_bundle(
+        &self,
+        skill_dir: &Path,
+        files: &BTreeMap<String, Vec<u8>>,
+        state: &RegistryFileState,
+    ) -> Result<(), SessionOpsError> {
+        let work_dir = self
+            .boundary
+            .resolve(Path::new(&format!(
+                ".install-{}-{}",
+                std::process::id(),
+                current_epoch_ms()
+            )))?
+            .absolute;
+        let staged = work_dir.join("new");
+        let previous = work_dir.join("old");
+        let result = self.swap_through(&staged, &previous, skill_dir, files, state);
+
+        // The old version is only still here if it could not be moved back. Then it must stay.
+        let is_disposable = result.is_ok() || matches!(previous.try_exists(), Ok(false));
+        if is_disposable && work_dir.exists() {
+            drop(remove_confined_tree(&self.boundary, &work_dir));
+        }
+        result
+    }
+
+    fn swap_through(
+        &self,
+        staged: &Path,
+        previous: &Path,
+        skill_dir: &Path,
+        files: &BTreeMap<String, Vec<u8>>,
+        state: &RegistryFileState,
+    ) -> Result<(), SessionOpsError> {
+        create_confined_dir_all(&self.boundary, staged)?;
+        write_bundle_files(&self.boundary, staged, files)?;
+        if let Some(scope_dir) = skill_dir.parent() {
+            create_confined_dir_all(&self.boundary, scope_dir)?;
+        }
+
+        let replaces = path_entry_exists_nofollow(skill_dir)?;
+        if replaces {
+            fs::rename(skill_dir, previous)?;
+        }
+        let swapped = fs::rename(staged, skill_dir)
+            .map_err(SessionOpsError::from)
+            .and_then(|()| self.save_state(state));
+        let Err(error) = swapped else {
+            return Ok(());
+        };
+
+        if path_entry_exists_nofollow(skill_dir)? {
+            remove_confined_tree(&self.boundary, skill_dir)?;
+        }
+        if replaces {
+            fs::rename(previous, skill_dir)?;
+        }
+        Err(error)
     }
 
     /// Read a local skill directory through [`ConfinedRoot`] + [`walk_confined`] (refusing
@@ -616,9 +674,14 @@ impl SkillRegistryManager {
     }
 
     /// Remove an installed skill bundle from the confined skills directory and update `registry.json`.
+    ///
+    /// Returns `false` and deletes nothing if this registry did not install the skill.
     pub fn remove(&self, name: &SkillName) -> Result<bool, SessionOpsError> {
         reject_symlink_ancestors(&self.root_path, false, "remove skill")?;
         let mut state = self.load_state()?;
+        if state.skills.remove(name).is_none() {
+            return Ok(false);
+        }
         reject_symlink_components_under_root(
             &self.root_path,
             name.relative_storage_dir(),
@@ -641,11 +704,8 @@ impl SkillRegistryManager {
                 }
             }
         }
-        let existed = state.skills.remove(name).is_some();
-        if existed {
-            self.save_state(&state)?;
-        }
-        Ok(existed)
+        self.save_state(&state)?;
+        Ok(true)
     }
 
     /// Verify live on-disk integrity of an installed skill against its recorded SHA-256 digest.

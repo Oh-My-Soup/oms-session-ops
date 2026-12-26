@@ -7,12 +7,14 @@ use sha2::Sha256;
 
 use crate::{
     anonymizer::patterns::{
-        HeaderWordMatch, detect_header_word, extract_drive_prefix, is_assignment_key,
-        is_auth_scheme_word, is_generic_segment, is_secret_assignment_key, is_secret_token,
-        is_sensitive_header_name, leading_open_quote, looks_like_email, looks_like_filesystem_path,
-        looks_like_url, peel_outer_quotes, peel_punctuation, split_hostname_with_port,
-        split_ip_token, split_known_extension, split_user_at_host, url_authority_has_userinfo,
-        word_closes_quote, word_ends_with_semicolon,
+        HeaderWordMatch, detect_header_word, extract_drive_prefix, find_bounded_identifier,
+        is_assignment_key, is_auth_scheme_word, is_code_delimiter, is_generic_segment,
+        is_plain_literal, is_secret_assignment_key, is_secret_token, is_sensitive_header_name,
+        leading_open_quote, looks_like_email, looks_like_filesystem_path, looks_like_url,
+        peel_outer_quotes, peel_punctuation, quote_open_before, split_hostname_with_port,
+        split_ip_token, split_known_extension, split_secret_assignment, split_secret_name,
+        split_user_at_host, starts_with_separator, url_authority_has_userinfo,
+        value_starts_and_closes_quote, word_closes_quote, word_ends_with_semicolon,
     },
     error::split_compact_json_segments,
     types::SecretSalt,
@@ -175,8 +177,21 @@ const ALLOWLISTED_LONG_FLAGS: &[&str] = &[
     "--workspace",
 ];
 
+/// Where the value of a secret ends.
+#[derive(Clone, Copy)]
+enum SecretValueEnd {
+    Word,
+    Quote(char),
+    Line,
+}
+
 enum LineScrubMode {
     Normal,
+    /// The name of a secret came, and its separator is the next word.
+    ExpectSecretSeparator(SecretValueEnd),
+    ExpectSecretValue(SecretValueEnd),
+    /// The rest of an unquoted passphrase, up to a comment.
+    PassphraseTail,
     ExpectAuthValue {
         closing_quote: Option<char>,
     },
@@ -495,6 +510,7 @@ impl PseudonymTable {
         let mut mode = LineScrubMode::Normal;
         let mut cursor = line;
 
+        let mut starts_line = true;
         while !cursor.is_empty() {
             let ws_len = cursor
                 .chars()
@@ -517,9 +533,28 @@ impl PseudonymTable {
                 break;
             };
             cursor = rest;
+            let is_first_word = starts_line;
+            // List and diff markers do not count as words.
+            starts_line = starts_line && matches!(raw_word, "-" | "+");
 
             for word in split_compact_json_segments(raw_word) {
                 match mode {
+                    LineScrubMode::ExpectSecretSeparator(end) => {
+                        let value = word.trim_start_matches([':', '=', '>']);
+                        let separator_len = word.len().saturating_sub(value.len());
+                        out.push_str(word.get(..separator_len).unwrap_or_default());
+                        mode = self.scrub_secret_value(value, end, &mut out);
+                        continue;
+                    }
+                    LineScrubMode::ExpectSecretValue(end) => {
+                        mode = self.scrub_secret_value(word, end, &mut out);
+                        continue;
+                    }
+                    LineScrubMode::PassphraseTail if !word.starts_with('#') => {
+                        self.emit_secret_word(word, &mut out);
+                        continue;
+                    }
+                    LineScrubMode::PassphraseTail => mode = LineScrubMode::Normal,
                     LineScrubMode::ExpectAuthValue { closing_quote } => {
                         let active_quote = closing_quote.or_else(|| leading_open_quote(word));
                         if is_auth_scheme_word(word) {
@@ -654,6 +689,42 @@ impl PseudonymTable {
                     }
                 }
 
+                if let Some(assignment) = split_secret_assignment(word) {
+                    out.push_str(&self.scrub_single_token(
+                        assignment.head,
+                        known_usernames,
+                        known_hostnames,
+                        known_repos,
+                        false,
+                    ));
+                    out.push_str(assignment.name);
+                    let end = if assignment.value.is_empty() {
+                        secret_value_end(assignment.head, assignment.name, is_first_word)
+                    } else {
+                        secret_value_end(assignment.head, assignment.name, false)
+                    };
+                    mode = self.scrub_secret_value(assignment.value, end, &mut out);
+                    continue;
+                }
+                let bare_name = split_secret_name(word)
+                    .filter(|_| word.len() == raw_word.len() && starts_with_separator(rest));
+                if let Some((head, name)) = bare_name {
+                    out.push_str(&self.scrub_single_token(
+                        head,
+                        known_usernames,
+                        known_hostnames,
+                        known_repos,
+                        false,
+                    ));
+                    out.push_str(name);
+                    mode = LineScrubMode::ExpectSecretSeparator(secret_value_end(
+                        head,
+                        name,
+                        is_first_word,
+                    ));
+                    continue;
+                }
+
                 let scrubbed = self.scrub_single_token(
                     word,
                     known_usernames,
@@ -666,6 +737,45 @@ impl PseudonymTable {
         }
 
         out
+    }
+
+    /// Replace `word`, a part of the value of a secret, and return what comes after it. The word
+    /// is empty if the value has not started yet.
+    fn scrub_secret_value(
+        &mut self,
+        word: &str,
+        end: SecretValueEnd,
+        out: &mut String,
+    ) -> LineScrubMode {
+        if word.is_empty() {
+            return LineScrubMode::ExpectSecretValue(end);
+        }
+
+        let end = match (end, leading_open_quote(word)) {
+            (SecretValueEnd::Word | SecretValueEnd::Line, Some(quote)) => {
+                SecretValueEnd::Quote(quote)
+            }
+            (SecretValueEnd::Line, None) if value_starts_and_closes_quote(word) => {
+                SecretValueEnd::Word
+            }
+            _ => end,
+        };
+        let is_scheme = is_auth_scheme_word(word);
+        if is_scheme || is_plain_literal(word) {
+            out.push_str(word);
+        } else {
+            self.emit_secret_word(word, out);
+        }
+
+        match end {
+            SecretValueEnd::Quote(quote) if word_closes_quote(word, quote) => LineScrubMode::Normal,
+            SecretValueEnd::Quote(_) => LineScrubMode::ExpectSecretValue(end),
+            SecretValueEnd::Word | SecretValueEnd::Line if is_scheme => {
+                LineScrubMode::ExpectSecretValue(end)
+            }
+            SecretValueEnd::Word => LineScrubMode::Normal,
+            SecretValueEnd::Line => LineScrubMode::PassphraseTail,
+        }
     }
 
     fn emit_secret_word(&mut self, word: &str, out: &mut String) {
@@ -849,7 +959,70 @@ impl PseudonymTable {
         if strict_shell_arg {
             return self.pseudonym(PseudonymCategory::Placeholder, core);
         }
-        core.to_owned()
+
+        // 10. Names, strings and paths inside code, as in `open("/home/alice/x")`.
+        if core.contains(is_code_delimiter) {
+            let mut out = String::with_capacity(core.len());
+            for piece in core.split_inclusive(is_code_delimiter) {
+                let body = piece.strip_suffix(is_code_delimiter).unwrap_or(piece);
+                out.push_str(&self.scrub_single_token(
+                    body,
+                    known_usernames,
+                    known_hostnames,
+                    known_repos,
+                    false,
+                ));
+                out.push_str(piece.get(body.len()..).unwrap_or_default());
+            }
+            return out;
+        }
+
+        // 11. Known names inside a longer word, as in `alice:staff`. A hostname often holds the
+        //     username, so it goes first.
+        let mut text = core.to_owned();
+        for (category, names) in [
+            (PseudonymCategory::Host, known_hostnames),
+            (PseudonymCategory::Repo, known_repos),
+            (PseudonymCategory::User, known_usernames),
+        ] {
+            for name in names {
+                text = self.scrub_embedded_name(text, name, category);
+            }
+        }
+        text
+    }
+
+    /// Replace every separate occurrence of `name` in `text`, in any ASCII case.
+    fn scrub_embedded_name(
+        &mut self,
+        text: String,
+        name: &str,
+        category: PseudonymCategory,
+    ) -> String {
+        if name.is_empty() {
+            return text;
+        }
+        // ASCII case does not change the length, so positions in both texts are the same.
+        let haystack = text.to_ascii_lowercase();
+        let needle = name.to_ascii_lowercase();
+        let mut out = String::new();
+        let mut copied = 0;
+        while let Some(start) = find_bounded_identifier(&haystack, &needle, copied) {
+            out.push_str(text.get(copied..start).unwrap_or_default());
+            out.push_str(&self.pseudonym(category, name));
+            copied = start.saturating_add(needle.len());
+            let count = match category {
+                PseudonymCategory::Host => &mut self.stats.hostnames_scrubbed,
+                PseudonymCategory::Repo => &mut self.stats.repos_scrubbed,
+                _ => &mut self.stats.usernames_scrubbed,
+            };
+            *count = count.saturating_add(1);
+        }
+        if copied == 0 {
+            return text;
+        }
+        out.push_str(text.get(copied..).unwrap_or_default());
+        out
     }
 
     fn scrub_key_value_pair(
@@ -919,5 +1092,19 @@ impl PseudonymTable {
             ));
         }
         parts.join("&")
+    }
+}
+
+/// Where the value of the secret `name` ends. An unquoted passphrase in a YAML or INI line can
+/// have several words.
+fn secret_value_end(head: &str, name: &str, is_first_word: bool) -> SecretValueEnd {
+    if let Some(quote) = quote_open_before(head, name) {
+        return SecretValueEnd::Quote(quote);
+    }
+    let is_whole_line = is_first_word && (head.is_empty() || head.ends_with(':'));
+    if is_whole_line && name.to_ascii_lowercase().contains("pass") {
+        SecretValueEnd::Line
+    } else {
+        SecretValueEnd::Word
     }
 }

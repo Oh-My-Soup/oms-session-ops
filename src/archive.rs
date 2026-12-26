@@ -8,6 +8,7 @@
 mod files;
 
 use std::{
+    fs,
     io::{Read, Seek, SeekFrom},
     path::Path,
 };
@@ -51,7 +52,7 @@ CREATE TABLE IF NOT EXISTS meta (
 
 CREATE TABLE IF NOT EXISTS sessions (
     id INTEGER PRIMARY KEY,
-    session_id TEXT NOT NULL UNIQUE,
+    session_id TEXT NOT NULL,
     source TEXT NOT NULL,
     project_cwd TEXT NOT NULL,
     title TEXT NOT NULL,
@@ -65,6 +66,10 @@ CREATE TABLE IF NOT EXISTS sessions (
 
 CREATE INDEX IF NOT EXISTS idx_sessions_project ON sessions(project_cwd);
 CREATE INDEX IF NOT EXISTS idx_sessions_modified ON sessions(modified_at_ms DESC);
+CREATE INDEX IF NOT EXISTS idx_sessions_session ON sessions(session_id);
+-- A session can span several files (Claude subagents), so only `file_path` is unique for them.
+CREATE UNIQUE INDEX IF NOT EXISTS idx_sessions_without_file
+    ON sessions(session_id) WHERE file_path IS NULL;
 
 CREATE TABLE IF NOT EXISTS messages (
     id INTEGER PRIMARY KEY,
@@ -274,8 +279,9 @@ impl TranscriptArchive {
         let existing: Option<(i64, String, i64)> = self
             .conn
             .query_row(
-                "SELECT id, content_digest, message_count FROM sessions WHERE session_id = ?1",
-                params![session.id.as_str()],
+                "SELECT id, content_digest, message_count FROM sessions
+                 WHERE session_id = ?1 AND file_path IS ?2",
+                params![session.id.as_str(), file_binding.map(|(path, _)| path)],
                 |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
             )
             .optional()?;
@@ -425,6 +431,8 @@ impl TranscriptArchive {
     /// - Skips completely when the file size matches the recorded `indexed_offset`.
     /// - Appends only newly written complete newline-terminated lines when the file grew.
     /// - Re-indexes from offset `0` cleanly when the file shrank or was rewritten.
+    /// - Stores nothing, also no offset, when no message was found, so that a later pass with the
+    ///   right `source` reads the same bytes again.
     /// - Opens the target without following symlinks at the file or its parent directories
     ///   (`CS-34`) and enforces [`ImportLimits`] (`CS-37`).
     pub fn index_jsonl_file(
@@ -443,7 +451,8 @@ impl TranscriptArchive {
             });
         }
 
-        let path_key = file_path.to_string_lossy().into_owned();
+        // One file must keep one key, however its path was written.
+        let path_key = fs::canonicalize(file_path)?.to_string_lossy().into_owned();
         let existing: Option<(i64, String, i64, String)> = self
             .conn
             .query_row(
@@ -512,6 +521,15 @@ impl TranscriptArchive {
                     ..ImportMetadataHint::default()
                 };
                 let parsed = import_session_from_str(source, delta_text, limits, &hint)?;
+                if !has_indexable_text(&parsed.messages) {
+                    return Ok(IndexFileReport {
+                        session_id: ImportedSessionId::new(stored_session_id)?,
+                        indexed_offset: stored_u64,
+                        messages_added: 0,
+                        full_reindex: false,
+                        skipped_unchanged: false,
+                    });
+                }
                 let updated_digest =
                     compute_incremental_digest(&stored_digest, next_offset, &parsed.messages);
 
@@ -608,6 +626,20 @@ impl TranscriptArchive {
             ..ImportMetadataHint::default()
         };
         let session = import_session_from_str(source, text, limits, &hint)?;
+        if !has_indexable_text(&session.messages) {
+            // The file was rewritten, so what was stored of it is gone.
+            self.conn.execute(
+                "DELETE FROM sessions WHERE file_path = ?1",
+                params![path_key],
+            )?;
+            return Ok(IndexFileReport {
+                session_id: session.id,
+                indexed_offset: 0,
+                messages_added: 0,
+                full_reindex: true,
+                skipped_unchanged: false,
+            });
+        }
 
         let indexed_offset = u64::try_from(effective_len).unwrap_or(0);
         let db_offset = i64::try_from(indexed_offset)
@@ -756,7 +788,7 @@ impl TranscriptArchive {
         let mut stmt = self.conn.prepare(
             "SELECT
                 project_cwd,
-                COUNT(*) AS session_count,
+                COUNT(DISTINCT session_id) AS session_count,
                 COALESCE(SUM(message_count), 0) AS message_count,
                 MAX(modified_at_ms) AS last_modified_ms
              FROM sessions
@@ -788,9 +820,11 @@ impl TranscriptArchive {
 
     /// Return aggregate session, message, and project counts stored in the archive.
     pub fn stats(&self) -> Result<ArchiveStats, SessionOpsError> {
-        let session_count: i64 =
-            self.conn
-                .query_row("SELECT COUNT(*) FROM sessions", [], |row| row.get(0))?;
+        let session_count: i64 = self.conn.query_row(
+            "SELECT COUNT(DISTINCT session_id) FROM sessions",
+            [],
+            |row| row.get(0),
+        )?;
         let message_count: i64 =
             self.conn
                 .query_row("SELECT COUNT(*) FROM messages", [], |row| row.get(0))?;
@@ -848,6 +882,12 @@ fn last_newline_offset(bytes: &[u8]) -> usize {
         Some(pos) => pos.saturating_add(1),
         None => 0,
     }
+}
+
+fn has_indexable_text(messages: &[ImportedMessage]) -> bool {
+    messages
+        .iter()
+        .any(|message| !message.is_meta && !message.plain_text().trim().is_empty())
 }
 
 fn compute_session_digest(session: &ImportedSession) -> ContentDigest {
