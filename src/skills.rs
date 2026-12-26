@@ -679,15 +679,15 @@ impl SkillRegistryManager {
     pub fn remove(&self, name: &SkillName) -> Result<bool, SessionOpsError> {
         reject_symlink_ancestors(&self.root_path, false, "remove skill")?;
         let mut state = self.load_state()?;
-        if state.skills.remove(name).is_none() {
-            return Ok(false);
-        }
         reject_symlink_components_under_root(
             &self.root_path,
             name.relative_storage_dir(),
             true,
             "remove skill",
         )?;
+        if state.skills.remove(name).is_none() {
+            return Ok(false);
+        }
         let skill_dir = self.confined_skill_dir(name)?;
         if path_entry_exists_nofollow(&skill_dir)? {
             remove_confined_tree(&self.boundary, &skill_dir)?;
