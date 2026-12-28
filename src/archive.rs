@@ -21,7 +21,8 @@ use crate::{
     archive::files::{enable_wal_bounded, prepare_private_sqlite_db, restrict_sqlite_sidecars},
     error::SessionOpsError,
     importers::{
-        ImportLimits, ImportMetadataHint, import_session_from_str, open_regular_file_no_symlinks,
+        ImportLimits, ImportMetadataHint, ensure_foreign_import_source, import_session_from_str,
+        open_regular_file_no_symlinks,
     },
     types::{
         ForeignSource, ImportedMessage, ImportedMessageId, ImportedSession, ImportedSessionId,
@@ -435,12 +436,15 @@ impl TranscriptArchive {
     ///   right `source` reads the same bytes again.
     /// - Opens the target without following symlinks at the file or its parent directories
     ///   (`CS-34`) and enforces [`ImportLimits`] (`CS-37`).
+    /// - Rejects [`ForeignSource::Oms`] fail-closed; native OMS sessions should be indexed via
+    ///   [`Self::index_session`].
     pub fn index_jsonl_file(
         &mut self,
         source: ForeignSource,
         file_path: &Path,
         limits: &ImportLimits,
     ) -> Result<IndexFileReport, SessionOpsError> {
+        ensure_foreign_import_source(source)?;
         let (mut file, file_size) = open_regular_file_no_symlinks(file_path)?;
         let max_u64 = u64::try_from(limits.max_input_bytes).unwrap_or(u64::MAX);
         if file_size > max_u64 {

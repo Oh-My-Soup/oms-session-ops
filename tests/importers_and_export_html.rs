@@ -9,9 +9,9 @@ use oms_session_ops::{
     ImportedBranch, ImportedBranchId, ImportedMessage, ImportedMessageId, ImportedSession,
     ImportedSessionId, MessageContentBlock, MessageRole, SessionOpsError, SubagentTrace,
     ThemeTokens, detect_foreign_source, escape_html_attr, escape_html_text,
-    escape_json_for_script_tag, export_session_to_html, import_session_from_confined_root,
-    import_session_from_path, import_session_from_str, validate_css_token_value,
-    write_session_html_file,
+    escape_json_for_script_tag, export_session_to_html, import_session_from_bytes,
+    import_session_from_confined_root, import_session_from_path, import_session_from_str,
+    validate_css_token_value, write_session_html_file,
 };
 use serde_json::json;
 use tempfile::TempDir;
@@ -851,4 +851,122 @@ fn html_export_file_writer_refuses_symlinked_grandparent_parent_and_leaf_targets
             "rejected dangling symlink write must never create target"
         );
     }
+}
+
+#[test]
+fn html_export_renders_oms_source_and_round_trips_embedded_json() {
+    assert_eq!(ForeignSource::Oms.display_name(), "OMS");
+    assert_eq!(ForeignSource::Oms.tag(), "@oms");
+    assert_eq!(ForeignSource::Oms.slug(), "oms");
+    assert_eq!(ForeignSource::Oms.to_string(), "@oms");
+    assert_eq!(
+        ForeignSource::parse_tag("@oms").expect("parse @oms tag"),
+        ForeignSource::Oms
+    );
+    assert_eq!(
+        ForeignSource::parse_tag("oms").expect("parse oms slug"),
+        ForeignSource::Oms
+    );
+    assert_eq!(
+        ForeignSource::parse_tag("  OMS  ").expect("parse uppercase OMS tag"),
+        ForeignSource::Oms
+    );
+
+    let branch_id = ImportedBranchId::new("branch-1").expect("branch id");
+    let msg_id = ImportedMessageId::new("m-1").expect("msg id");
+    let oms_session = ImportedSession {
+        id: ImportedSessionId::new("sess-42").expect("session id"),
+        source: ForeignSource::Oms,
+        title: Some("Native OMS Session".to_owned()),
+        cwd: Some("/workspace/oms".to_owned()),
+        created_at_ms: 1_766_300_000_000,
+        modified_at_ms: 1_766_300_005_000,
+        forked_from: None,
+        messages: vec![ImportedMessage {
+            id: msg_id.clone(),
+            parent_id: None,
+            branch_id: branch_id.clone(),
+            role: MessageRole::User,
+            timestamp_ms: 1_766_300_001_000,
+            model: None,
+            stop_reason: None,
+            blocks: vec![MessageContentBlock::Text {
+                text: "Verify OMS native HTML export source label.".to_owned(),
+            }],
+            usage: None,
+            is_meta: false,
+            error_message: None,
+        }],
+        branches: vec![ImportedBranch {
+            id: branch_id.clone(),
+            name: "Branch 1".to_owned(),
+            fork_from_message_id: None,
+            head_message_id: Some(msg_id),
+            message_count: 1,
+        }],
+        active_branch_id: branch_id,
+        subagent_traces: Vec::new(),
+        warnings: Vec::new(),
+    };
+
+    let options = HtmlExportOptions::default();
+    let html = export_session_to_html(&oms_session, &options).expect("export native OMS HTML");
+    assert!(html.contains("<span>Source: OMS</span>"));
+    assert!(!html.contains("Source: Claude Code"));
+
+    let (_, script_tail) = html
+        .split_once("<script id=\"oms-session-data\" type=\"application/json\">")
+        .expect("embedded JSON script tag must exist");
+    let (json_payload, _) = script_tail
+        .split_once("</script>")
+        .expect("closing script tag must exist");
+    assert!(json_payload.contains("\"source\":\"oms\""));
+    let roundtrip: ImportedSession =
+        serde_json::from_str(json_payload).expect("embedded native OMS JSON must round-trip");
+    assert_eq!(roundtrip.source, ForeignSource::Oms);
+
+    let temp_dir = TempDir::new().expect("tempdir");
+    let out_file = temp_dir.path().join("native-oms.html");
+    let bytes = write_session_html_file(&oms_session, &out_file, &options)
+        .expect("write native OMS HTML file");
+    assert_eq!(bytes, html.len());
+    let disk_html = fs::read_to_string(&out_file).expect("read written HTML");
+    assert!(disk_html.contains("<span>Source: OMS</span>"));
+}
+
+#[test]
+fn foreign_session_importers_reject_native_oms_source() {
+    let limits = ImportLimits::default();
+    let hint = ImportMetadataHint::default();
+
+    let str_err = import_session_from_str(ForeignSource::Oms, CLAUDE_SAMPLE_JSONL, &limits, &hint)
+        .expect_err("import_session_from_str must reject ForeignSource::Oms");
+    assert!(matches!(str_err, SessionOpsError::InvalidInput(_)));
+
+    let bytes_err = import_session_from_bytes(
+        ForeignSource::Oms,
+        CLAUDE_SAMPLE_JSONL.as_bytes(),
+        &limits,
+        &hint,
+    )
+    .expect_err("import_session_from_bytes must reject ForeignSource::Oms");
+    assert!(matches!(bytes_err, SessionOpsError::InvalidInput(_)));
+
+    let temp_dir = TempDir::new().expect("tempdir");
+    let missing_path = temp_dir.path().join("does-not-exist.jsonl");
+    let missing_err = import_session_from_path(ForeignSource::Oms, &missing_path, &limits)
+        .expect_err("import_session_from_path must reject ForeignSource::Oms before file I/O");
+    assert!(matches!(missing_err, SessionOpsError::InvalidInput(_)));
+
+    let sample_path = temp_dir.path().join("sample.jsonl");
+    fs::write(&sample_path, CLAUDE_SAMPLE_JSONL).expect("write sample transcript");
+    let path_err = import_session_from_path(ForeignSource::Oms, &sample_path, &limits)
+        .expect_err("import_session_from_path must reject ForeignSource::Oms");
+    assert!(matches!(path_err, SessionOpsError::InvalidInput(_)));
+
+    let root = ConfinedRoot::open(temp_dir.path()).expect("confined root");
+    let root_err =
+        import_session_from_confined_root(ForeignSource::Oms, &root, "sample.jsonl", &limits)
+            .expect_err("import_session_from_confined_root must reject ForeignSource::Oms");
+    assert!(matches!(root_err, SessionOpsError::InvalidInput(_)));
 }

@@ -82,13 +82,32 @@ pub struct ImportMetadataHint {
     pub fallback_timestamp_ms: i64,
 }
 
+fn reject_oms_foreign_import() -> SessionOpsError {
+    SessionOpsError::InvalidInput(
+        "native OMS sessions cannot be imported via foreign transcript importers (expected @claude, @codex, or @agy)"
+            .to_owned(),
+    )
+}
+
+/// Reject native [`ForeignSource::Oms`] inputs on foreign-transcript importer entrypoints.
+pub(crate) fn ensure_foreign_import_source(source: ForeignSource) -> Result<(), SessionOpsError> {
+    if matches!(source, ForeignSource::Oms) {
+        return Err(reject_oms_foreign_import());
+    }
+    Ok(())
+}
+
 /// Import an external session transcript from UTF-8 text (JSONL or JSON).
+///
+/// Rejects [`ForeignSource::Oms`] fail-closed because native OMS sessions are already stored in
+/// OMS format rather than imported from a foreign transcript schema.
 pub fn import_session_from_str(
     source: ForeignSource,
     input: &str,
     limits: &ImportLimits,
     hint: &ImportMetadataHint,
 ) -> Result<ImportedSession, SessionOpsError> {
+    ensure_foreign_import_source(source)?;
     if input.len() > limits.max_input_bytes {
         return Err(SessionOpsError::LimitExceeded {
             resource: "import_input_bytes",
@@ -109,6 +128,7 @@ pub fn import_session_from_str(
         ForeignSource::Antigravity => {
             antigravity::parse_antigravity_records(&records, limits, hint)
         }
+        ForeignSource::Oms => Err(reject_oms_foreign_import()),
     }
 }
 
@@ -119,6 +139,7 @@ pub fn import_session_from_bytes(
     limits: &ImportLimits,
     hint: &ImportMetadataHint,
 ) -> Result<ImportedSession, SessionOpsError> {
+    ensure_foreign_import_source(source)?;
     if bytes.len() > limits.max_input_bytes {
         return Err(SessionOpsError::LimitExceeded {
             resource: "import_input_bytes",
@@ -137,6 +158,7 @@ pub fn import_session_from_path(
     file_path: &Path,
     limits: &ImportLimits,
 ) -> Result<ImportedSession, SessionOpsError> {
+    ensure_foreign_import_source(source)?;
     let (mut file, file_size) = open_regular_file_no_symlinks(file_path)?;
     let max_u64 = u64::try_from(limits.max_input_bytes).unwrap_or(u64::MAX);
     if file_size > max_u64 {
@@ -327,6 +349,7 @@ pub fn import_session_from_confined_root(
     relative_path: &str,
     limits: &ImportLimits,
 ) -> Result<ImportedSession, SessionOpsError> {
+    ensure_foreign_import_source(source)?;
     let read_result = root.read_file_bounded(relative_path, limits.max_input_bytes)?;
     if read_result.truncated {
         return Err(SessionOpsError::LimitExceeded {
